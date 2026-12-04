@@ -1,0 +1,22 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+.local/
+.agents/
+.DS_Store
+
+artifacts/
+data/
+third_party/
+.ipynb_checkpoints/
+.ruff_cache/
+.pytest_cache/
+docs/papers/
+docs/figures/

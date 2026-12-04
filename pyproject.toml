@@ -1,0 +1,36 @@
+[project]
+name = "ascendwave"
+version = "0.1.0"
+description = "Multi-physics wave modelling and FWI with native Ascend C kernels"
+readme = "README.md"
+authors = [
+    { name = "barkure", email = "thebarkure@gmail.com" }
+]
+requires-python = ">=3.12,<3.13"
+dependencies = ["numpy>=2.2"]
+
+[project.scripts]
+ascendwave = "ascendwave.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.4,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+source-include = ["scripts/build_ascendc.sh", "docs/**", "tests/**", ".python-version", "uv.lock"]
+
+[dependency-groups]
+dev = ["pytest>=8.3", "ruff>=0.11"]
+
+[tool.pytest.ini_options]
+addopts = "-m 'not npu'"
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = ["npu: requires a compiled Ascend C backend and a visible NPU"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
