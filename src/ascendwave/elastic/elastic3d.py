@@ -19,6 +19,109 @@ def _sponge_1d(n, lo, hi, dtype):
     return d.astype(dtype)
 
 
+def _stagger_elastic3d_materials(mu_p, b_p, logical_shape, dtype=None):
+    """Compute staggered shear-modulus and buoyancy arrays on ``[:lz, :ly, :lx]``."""
+    dt = mu_p.dtype if dtype is None else np.dtype(dtype)
+    lz, ly, lx = logical_shape
+    shape = mu_p.shape
+
+    bz_p = np.zeros(shape, dtype=dt)
+    bz_p[: lz - 1, :ly, :lx] = 0.5 * (b_p[: lz - 1, :ly, :lx] + b_p[1:lz, :ly, :lx])
+    bz_p[lz - 1, :ly, :lx] = b_p[lz - 1, :ly, :lx]
+
+    by_p = np.zeros(shape, dtype=dt)
+    by_p[:lz, : ly - 1, :lx] = 0.5 * (b_p[:lz, : ly - 1, :lx] + b_p[:lz, 1:ly, :lx])
+    by_p[:lz, ly - 1, :lx] = b_p[:lz, ly - 1, :lx]
+
+    bx_p = np.zeros(shape, dtype=dt)
+    bx_p[:lz, :ly, : lx - 1] = 0.5 * (b_p[:lz, :ly, : lx - 1] + b_p[:lz, :ly, 1:lx])
+    bx_p[:lz, :ly, lx - 1] = b_p[:lz, :ly, lx - 1]
+
+    muzy_p = np.zeros(shape, dtype=dt)
+    muzy_p[: lz - 1, : ly - 1, :lx] = 0.25 * (
+        mu_p[: lz - 1, : ly - 1, :lx]
+        + mu_p[1:lz, : ly - 1, :lx]
+        + mu_p[: lz - 1, 1:ly, :lx]
+        + mu_p[1:lz, 1:ly, :lx]
+    )
+    muzy_p[lz - 1, :ly, :lx] = mu_p[lz - 1, :ly, :lx]
+    muzy_p[:lz, ly - 1, :lx] = mu_p[:lz, ly - 1, :lx]
+
+    muzx_p = np.zeros(shape, dtype=dt)
+    muzx_p[: lz - 1, :ly, : lx - 1] = 0.25 * (
+        mu_p[: lz - 1, :ly, : lx - 1]
+        + mu_p[1:lz, :ly, : lx - 1]
+        + mu_p[: lz - 1, :ly, 1:lx]
+        + mu_p[1:lz, :ly, 1:lx]
+    )
+    muzx_p[lz - 1, :ly, :lx] = mu_p[lz - 1, :ly, :lx]
+    muzx_p[:lz, :ly, lx - 1] = mu_p[:lz, :ly, lx - 1]
+
+    muyx_p = np.zeros(shape, dtype=dt)
+    muyx_p[:lz, : ly - 1, : lx - 1] = 0.25 * (
+        mu_p[:lz, : ly - 1, : lx - 1]
+        + mu_p[:lz, 1:ly, : lx - 1]
+        + mu_p[:lz, : ly - 1, 1:lx]
+        + mu_p[:lz, 1:ly, 1:lx]
+    )
+    muyx_p[:lz, ly - 1, :lx] = mu_p[:lz, ly - 1, :lx]
+    muyx_p[:lz, :ly, lx - 1] = mu_p[:lz, :ly, lx - 1]
+
+    return muzy_p, muzx_p, muyx_p, bz_p, by_p, bx_p
+
+
+def _fold_staggered_elastic3d_gradients(
+    gmu, gmuzy, gmuzx, gmuyx, gbz, gby, gbx, logical_shape=None
+):
+    """Back-project staggered 3D elastic material gradients to cell centers."""
+    lz, ly, lx = gmu.shape if logical_shape is None else logical_shape
+    dt = gmu.dtype
+    gm = np.array(gmu[:lz, :ly, :lx], dtype=dt, copy=True)
+    gmzy = gmuzy[:lz, :ly, :lx]
+    gmzx = gmuzx[:lz, :ly, :lx]
+    gmyx = gmuyx[:lz, :ly, :lx]
+
+    gm[:-1, :-1, :] += 0.25 * gmzy[:-1, :-1, :]
+    gm[1:, :-1, :] += 0.25 * gmzy[:-1, :-1, :]
+    gm[:-1, 1:, :] += 0.25 * gmzy[:-1, :-1, :]
+    gm[1:, 1:, :] += 0.25 * gmzy[:-1, :-1, :]
+    gm[-1, :, :] += gmzy[-1, :, :]
+    gm[:, -1, :] += gmzy[:, -1, :]
+
+    gm[:-1, :, :-1] += 0.25 * gmzx[:-1, :, :-1]
+    gm[1:, :, :-1] += 0.25 * gmzx[:-1, :, :-1]
+    gm[:-1, :, 1:] += 0.25 * gmzx[:-1, :, :-1]
+    gm[1:, :, 1:] += 0.25 * gmzx[:-1, :, :-1]
+    gm[-1, :, :] += gmzx[-1, :, :]
+    gm[:, :, -1] += gmzx[:, :, -1]
+
+    gm[:, :-1, :-1] += 0.25 * gmyx[:, :-1, :-1]
+    gm[:, 1:, :-1] += 0.25 * gmyx[:, :-1, :-1]
+    gm[:, :-1, 1:] += 0.25 * gmyx[:, :-1, :-1]
+    gm[:, 1:, 1:] += 0.25 * gmyx[:, :-1, :-1]
+    gm[:, -1, :] += gmyx[:, -1, :]
+    gm[:, :, -1] += gmyx[:, :, -1]
+
+    gb = np.zeros((lz, ly, lx), dtype=dt)
+    gbz_l = gbz[:lz, :ly, :lx]
+    gby_l = gby[:lz, :ly, :lx]
+    gbx_l = gbx[:lz, :ly, :lx]
+
+    gb[:-1, :, :] += 0.5 * gbz_l[:-1, :, :]
+    gb[1:, :, :] += 0.5 * gbz_l[:-1, :, :]
+    gb[-1, :, :] += gbz_l[-1, :, :]
+
+    gb[:, :-1, :] += 0.5 * gby_l[:, :-1, :]
+    gb[:, 1:, :] += 0.5 * gby_l[:, :-1, :]
+    gb[:, -1, :] += gby_l[:, -1, :]
+
+    gb[:, :, :-1] += 0.5 * gbx_l[:, :, :-1]
+    gb[:, :, 1:] += 0.5 * gbx_l[:, :, :-1]
+    gb[:, :, -1] += gbx_l[:, :, -1]
+
+    return gm, gb
+
+
 def prepare_elastic3d(
     lamb,
     mu,
@@ -45,54 +148,16 @@ def prepare_elastic3d(
     dt = float(dt)
     widths = (int(pml_width),) * 6 if isinstance(pml_width, (int, np.integer)) else tuple(int(x) for x in pml_width)
     grid = Grid3D(lamb.shape, widths, 2, alignment=8)
-    nz, ny, pitch = grid.padded
+    _, _, pitch = grid.padded
     lz, ly, lx = grid.logical
 
     lamb_p = grid.extend(lamb).astype(dtype)
     mu_p = grid.extend(mu).astype(dtype)
     b_p = grid.extend(buoyancy).astype(dtype)
 
-    bz_p = np.zeros((nz, ny, pitch), dtype=dtype)
-    bz_p[: lz - 1, :ly, :lx] = 0.5 * (b_p[: lz - 1, :ly, :lx] + b_p[1:lz, :ly, :lx])
-    bz_p[lz - 1, :ly, :lx] = b_p[lz - 1, :ly, :lx]
-
-    by_p = np.zeros((nz, ny, pitch), dtype=dtype)
-    by_p[:lz, : ly - 1, :lx] = 0.5 * (b_p[:lz, : ly - 1, :lx] + b_p[:lz, 1:ly, :lx])
-    by_p[:lz, ly - 1, :lx] = b_p[:lz, ly - 1, :lx]
-
-    bx_p = np.zeros((nz, ny, pitch), dtype=dtype)
-    bx_p[:lz, :ly, : lx - 1] = 0.5 * (b_p[:lz, :ly, : lx - 1] + b_p[:lz, :ly, 1:lx])
-    bx_p[:lz, :ly, lx - 1] = b_p[:lz, :ly, lx - 1]
-
-    muzy_p = np.zeros((nz, ny, pitch), dtype=dtype)
-    muzy_p[: lz - 1, : ly - 1, :lx] = 0.25 * (
-        mu_p[: lz - 1, : ly - 1, :lx]
-        + mu_p[1:lz, : ly - 1, :lx]
-        + mu_p[: lz - 1, 1:ly, :lx]
-        + mu_p[1:lz, 1:ly, :lx]
+    muzy_p, muzx_p, muyx_p, bz_p, by_p, bx_p = _stagger_elastic3d_materials(
+        mu_p, b_p, grid.logical, dtype=dtype
     )
-    muzy_p[lz - 1, :ly, :lx] = mu_p[lz - 1, :ly, :lx]
-    muzy_p[:lz, ly - 1, :lx] = mu_p[:lz, ly - 1, :lx]
-
-    muzx_p = np.zeros((nz, ny, pitch), dtype=dtype)
-    muzx_p[: lz - 1, :ly, : lx - 1] = 0.25 * (
-        mu_p[: lz - 1, :ly, : lx - 1]
-        + mu_p[1:lz, :ly, : lx - 1]
-        + mu_p[: lz - 1, :ly, 1:lx]
-        + mu_p[1:lz, :ly, 1:lx]
-    )
-    muzx_p[lz - 1, :ly, :lx] = mu_p[lz - 1, :ly, :lx]
-    muzx_p[:lz, :ly, lx - 1] = mu_p[:lz, :ly, lx - 1]
-
-    muyx_p = np.zeros((nz, ny, pitch), dtype=dtype)
-    muyx_p[:lz, : ly - 1, : lx - 1] = 0.25 * (
-        mu_p[:lz, : ly - 1, : lx - 1]
-        + mu_p[:lz, 1:ly, : lx - 1]
-        + mu_p[:lz, : ly - 1, 1:lx]
-        + mu_p[:lz, 1:ly, 1:lx]
-    )
-    muyx_p[:lz, ly - 1, :lx] = mu_p[:lz, ly - 1, :lx]
-    muyx_p[:lz, :ly, lx - 1] = mu_p[:lz, :ly, lx - 1]
 
     damp_z = _sponge_1d(lz, widths[0], widths[1], dtype)
     damp_y = _sponge_1d(ly, widths[2], widths[3], dtype)
@@ -153,6 +218,15 @@ def elastic3d(
     """Run 3D 4th-order staggered-grid elastic wave propagation on Ascend NPU."""
     if backend not in ("auto", "ascendc"):
         raise ValueError(f"Unsupported backend {backend!r} for elastic3d; use 'auto' or 'ascendc'")
+    if (
+        isinstance(device, (bool, np.bool_))
+        or not isinstance(device, (int, np.integer))
+        or not 0 <= device < 2**31
+    ):
+        raise ValueError(
+            f"device must be a non-negative int32 integer, got {device!r}"
+        )
+    device = int(device)
     dz, dy, dx = (
         (float(grid_spacing),) * 3
         if np.ndim(grid_spacing) == 0

@@ -48,10 +48,4 @@ void transferHostState(void* packed, size_t fieldBytes,
               "public state transfer");
     }
 }
-
-inline void zeroReplay(Resources& resource, size_t fieldBytes) {
-    for (void* p : resource.buffers)
-        check(aclrtMemsetAsync(p, fieldBytes, 0, fieldBytes, resource.stream),
-              "zero replay fields");
-}
 } // namespace ascendwave

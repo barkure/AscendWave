@@ -1,5 +1,6 @@
 """Shared acoustic result types and one-dimensional PML profiles."""
 
+import sys
 from dataclasses import dataclass, field
 from time import perf_counter
 
@@ -46,7 +47,7 @@ class ScalarResult:
         """
         if self._context is None:
             raise RuntimeError(
-                "Call scalar3d(..., requires_grad=True) before backward; context may be closed"
+                "Call scalar2d/scalar3d(..., requires_grad=True) before backward; context may be closed"
             )
         g = np.asarray(receiver_gradient, dtype=self.receivers.dtype)
         if g.shape != self.receivers.shape or not np.isfinite(g).all():
@@ -80,7 +81,12 @@ class ScalarResult:
         self.close()
 
     def __del__(self):
-        self.close()
+        if sys.is_finalizing():
+            return
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def _profiles(

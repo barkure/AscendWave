@@ -1,6 +1,8 @@
 """ctypes binding for 2D elastic Ascend C kernels."""
 
 import ctypes
+import sys
+import threading
 
 import numpy as np
 
@@ -40,40 +42,32 @@ class _E2Stats(ctypes.Structure):
     _fields_ = [("compute", ctypes.c_double), ("bytes", ctypes.c_size_t)]
 
 
-_bound = False
+_LOCK = threading.Lock()
 
 
 def _lib():
-    global _bound
-    lib = _library()
-    if not _bound:
-        lib.aw_e2_forward.argtypes = [
-            ctypes.POINTER(_E2Config),
-            _FP, _FP, _FP, _FP, _FP, _FP,
-            _IP, _IP, _FP,
-            _FP, _FP,
-            ctypes.POINTER(_E2Stats),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        lib.aw_e2_forward.restype = ctypes.c_int
-        lib.aw_e2_backward.argtypes = [
-            ctypes.c_void_p,
-            _FP, _FP, _FP, _FP, _FP, _FP, _FP,
-            ctypes.c_size_t,
-        ]
-        lib.aw_e2_backward.restype = ctypes.c_int
-        lib.aw_e2_free.argtypes = [ctypes.c_void_p]
-        lib.aw_e2_free.restype = None
-        _bound = True
-    return lib
-
-
-def _fp(a):
-    return np.ascontiguousarray(a, dtype=np.float32).ctypes.data_as(_FP)
-
-
-def _ip(a):
-    return np.ascontiguousarray(a, dtype=np.int32).ctypes.data_as(_IP)
+    with _LOCK:
+        lib = _library()
+        if not getattr(lib, "_e2_configured", False):
+            lib.aw_e2_forward.argtypes = [
+                ctypes.POINTER(_E2Config),
+                _FP, _FP, _FP, _FP, _FP, _FP,
+                _IP, _IP, _FP,
+                _FP, _FP,
+                ctypes.POINTER(_E2Stats),
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            lib.aw_e2_forward.restype = ctypes.c_int
+            lib.aw_e2_backward.argtypes = [
+                ctypes.c_void_p,
+                _FP, _FP, _FP, _FP, _FP, _FP, _FP,
+                ctypes.c_size_t,
+            ]
+            lib.aw_e2_backward.restype = ctypes.c_int
+            lib.aw_e2_free.argtypes = [ctypes.c_void_p]
+            lib.aw_e2_free.restype = None
+            lib._e2_configured = True
+        return lib
 
 
 class Elastic2DContext:
@@ -97,8 +91,13 @@ class Elastic2DContext:
 
         rc = _lib().aw_e2_backward(
             self._handle,
-            _fp(grad_t),
-            _fp(glamb), _fp(gmu), _fp(gmuxy), _fp(gby), _fp(gbx), _fp(gq),
+            grad_t.ctypes.data_as(_FP),
+            glamb.ctypes.data_as(_FP),
+            gmu.ctypes.data_as(_FP),
+            gmuxy.ctypes.data_as(_FP),
+            gby.ctypes.data_as(_FP),
+            gbx.ctypes.data_as(_FP),
+            gq.ctypes.data_as(_FP),
             grad_t.size,
         )
         if rc != 0:
@@ -133,9 +132,17 @@ class Elastic2DContext:
         )
 
     def close(self):
-        if self._handle:
+        if getattr(self, "_handle", None):
             _lib().aw_e2_free(self._handle)
             self._handle = None
+
+    def __del__(self):
+        if sys.is_finalizing():
+            return
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def run_forward(p, device, requires_grad, checkpoint):
@@ -152,6 +159,15 @@ def run_forward(p, device, requires_grad, checkpoint):
         checkpoint=int(checkpoint),
         dy=float(p["dy"]), dx=float(p["dx"]), dt=float(p["dt"]),
     )
+    lamb = np.ascontiguousarray(p["lamb"], dtype=np.float32)
+    l2m = np.ascontiguousarray(p["l2m"], dtype=np.float32)
+    muxy = np.ascontiguousarray(p["muxy"], dtype=np.float32)
+    by = np.ascontiguousarray(p["by"], dtype=np.float32)
+    bx = np.ascontiguousarray(p["bx"], dtype=np.float32)
+    profiles = np.ascontiguousarray(p["profiles"], dtype=np.float32)
+    src = np.ascontiguousarray(p["src"], dtype=np.int32)
+    rec = np.ascontiguousarray(p["rec"], dtype=np.int32)
+    q = np.ascontiguousarray(p["q"], dtype=np.float32)
     out_buf = np.zeros((p["shots"], p["sample_steps"], p["nr"]), dtype=np.float32)
     vy_final = np.zeros((p["shots"], ny, pitch), dtype=np.float32)
     stats = _E2Stats()
@@ -159,10 +175,17 @@ def run_forward(p, device, requires_grad, checkpoint):
 
     rc = _lib().aw_e2_forward(
         ctypes.byref(cfg),
-        _fp(p["lamb"]), _fp(p["l2m"]), _fp(p["muxy"]),
-        _fp(p["by"]), _fp(p["bx"]), _fp(p["profiles"]),
-        _ip(p["src"]), _ip(p["rec"]), _fp(p["q"]),
-        _fp(out_buf), _fp(vy_final),
+        lamb.ctypes.data_as(_FP),
+        l2m.ctypes.data_as(_FP),
+        muxy.ctypes.data_as(_FP),
+        by.ctypes.data_as(_FP),
+        bx.ctypes.data_as(_FP),
+        profiles.ctypes.data_as(_FP),
+        src.ctypes.data_as(_IP),
+        rec.ctypes.data_as(_IP),
+        q.ctypes.data_as(_FP),
+        out_buf.ctypes.data_as(_FP),
+        vy_final.ctypes.data_as(_FP),
         ctypes.byref(stats),
         ctypes.byref(handle),
     )
@@ -170,6 +193,6 @@ def run_forward(p, device, requires_grad, checkpoint):
         raise RuntimeError(f"aw_e2_forward failed with rc={rc}")
 
     receivers = np.ascontiguousarray(np.transpose(out_buf, (0, 2, 1)))
-    vy_crop = np.stack([p["grid"].crop(vy_final[s]) for s in range(p["shots"])], axis=0)
+    vy_crop = p["grid"].crop(vy_final)
     ctx = Elastic2DContext(handle, p) if requires_grad else None
     return receivers, vy_crop, float(stats.compute), int(stats.bytes), ctx

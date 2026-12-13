@@ -141,7 +141,7 @@ static int s3forward(const S3Config* cfg, const float* c, const float* profiles,
  try {
   if (cfg->radius < 1 || cfg->radius > 4 || cfg->sample_steps < 1) throw std::runtime_error("invalid scalar radius");
   ascendwave::initialize();
-  ascendwave::check(aclrtSetDevice(cfg->device), "set device");
+  ascendwave::DeviceGuard deviceGuard(cfg->device);
   *context = nullptr;
   auto owner = std::make_unique<S3Context>();
   auto* x = owner.get();
@@ -150,8 +150,7 @@ static int s3forward(const S3Config* cfg, const float* c, const float* profiles,
   x->plane = int64_t(cfg->nz) * cfg->ny * cfg->pitch;
   x->state = cfg->shots * x->plane * 4;
   ascendwave::check(aclrtCreateStream(&x->stream), "stream");
-  int64_t cores = 0;
-  ascendwave::check(aclrtGetDeviceInfo(cfg->device, ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores), "cores");
+  int64_t cores = static_cast<int64_t>(ascendwave::queryDeviceInfo(cfg->device).aivCores);
   if (cores < 1) throw std::runtime_error("no vector cores");
   int64_t activeZ = std::max<int64_t>(1, cfg->lz - 2 * cfg->radius);
   int64_t activeY = std::max<int64_t>(1, cfg->ly - 2 * cfg->radius);
@@ -209,7 +208,7 @@ extern "C" int aw_s3_backward(void* context, const float* grad, float* gv, float
  try {
   auto* x = (S3Context*)context;
   auto& c = x->cfg;
-  ascendwave::check(aclrtSetDevice(c.device), "set device");
+  ascendwave::DeviceGuard deviceGuard(c.device);
   ascendwave::Resources scratch;
   scratch.device = c.device;
   struct Sync { aclrtStream s; ~Sync() { aclrtSynchronizeStream(s); } } sync{x->stream};

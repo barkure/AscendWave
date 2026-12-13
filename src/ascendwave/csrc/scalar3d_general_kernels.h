@@ -1342,7 +1342,7 @@ __aicore__ inline void aw_scalar3_adj_batched_y_pml_axis(StaggeredVectors& v,
  v.WaitVToMte2();
 }
 
-// Adjoint Y-PML transpose term from UB windows (wWin, pYWin, zYWin) — ZERO GM reads!
+// Adjoint Y-PML transpose term from UB windows (wWin, pYWin, zYWin) -- ZERO GM reads!
 __aicore__ inline void aw_scalar3_adj_y_win_term(StaggeredVectors& v,
  LocalTensor<float>& wWin, LocalTensor<float>& pYWin, LocalTensor<float>& zYWin,
  LocalTensor<float>& profUB, GlobalTensor<float>& profGM, bool profCached,

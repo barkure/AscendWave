@@ -199,6 +199,7 @@ def scalar3d(
 
     if (
         backend != "npu"
+        or isinstance(device, (bool, np.bool_))
         or not isinstance(device, (int, np.integer))
         or not 0 <= device < 2**31
     ):

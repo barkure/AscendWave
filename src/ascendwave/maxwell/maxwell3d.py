@@ -101,6 +101,15 @@ def maxwell3d(
     """Run 3D Yee Maxwell forward (and optional adjoint) simulation on Ascend NPU."""
     if backend not in ("auto", "ascendc"):
         raise ValueError(f"Unsupported backend {backend!r} for maxwell3d; use 'auto' or 'ascendc'")
+    if (
+        isinstance(device, (bool, np.bool_))
+        or not isinstance(device, (int, np.integer))
+        or not 0 <= device < 2**31
+    ):
+        raise ValueError(
+            f"device must be a non-negative int32 integer, got {device!r}"
+        )
+    device = int(device)
     p = prepare_maxwell3d(
         epsilon_r,
         sigma,

@@ -1,6 +1,8 @@
 """3D scalar C ABI. Hardware validation is explicitly opt-in."""
 
 import ctypes as ct
+import sys
+import threading
 from time import perf_counter
 
 import numpy as np
@@ -53,28 +55,32 @@ class Stats(ct.Structure):
     _fields_ = [("compute", ct.c_double), ("bytes", ct.c_uint64)]
 
 
+_LOCK = threading.Lock()
+
+
 def functions():
-    lib = _library()
-    if not getattr(lib, "_s3_configured", False):
-        version = getattr(lib, "aw_s3_checkpoint_abi", None)
-        if version is None:
-            raise RuntimeError("Rebuild Ascend C: 3D checkpoint ABI is missing")
-        version.argtypes, version.restype = [], ct.c_int
-        if version() != 9:
-            raise RuntimeError("Rebuild Ascend C: incompatible 3D checkpoint ABI")
-        lib.aw_s3_forward.argtypes = (
-            [ct.c_void_p] * 11
-            + [ct.c_size_t]
-            + [ct.c_void_p] * 2
-            + [ct.c_void_p, ct.c_int32, ct.c_void_p, ct.c_void_p]
-        )
-        lib.aw_s3_forward.restype = ct.c_int
-        lib.aw_s3_backward.argtypes = [ct.c_void_p] * 6 + [ct.c_size_t]
-        lib.aw_s3_backward.restype = ct.c_int
-        lib.aw_s3_free.argtypes = [ct.c_void_p]
-        lib.aw_s3_free.restype = None
-        lib._s3_configured = True
-    return lib
+    with _LOCK:
+        lib = _library()
+        if not getattr(lib, "_s3_configured", False):
+            version = getattr(lib, "aw_s3_checkpoint_abi", None)
+            if version is None:
+                raise RuntimeError("Rebuild Ascend C: 3D checkpoint ABI is missing")
+            version.argtypes, version.restype = [], ct.c_int
+            if version() != 9:
+                raise RuntimeError("Rebuild Ascend C: incompatible 3D checkpoint ABI")
+            lib.aw_s3_forward.argtypes = (
+                [ct.c_void_p] * 11
+                + [ct.c_size_t]
+                + [ct.c_void_p] * 2
+                + [ct.c_void_p, ct.c_int32, ct.c_void_p, ct.c_void_p]
+            )
+            lib.aw_s3_forward.restype = ct.c_int
+            lib.aw_s3_backward.argtypes = [ct.c_void_p] * 6 + [ct.c_size_t]
+            lib.aw_s3_backward.restype = ct.c_int
+            lib.aw_s3_free.argtypes = [ct.c_void_p]
+            lib.aw_s3_free.restype = None
+            lib._s3_configured = True
+        return lib
 
 
 class Context:
@@ -82,12 +88,17 @@ class Context:
         self.pointer, self.p = pointer, p
 
     def close(self):
-        if self.pointer:
+        if getattr(self, "pointer", None):
             functions().aw_s3_free(self.pointer)
             self.pointer = None
 
     def __del__(self):
-        self.close()
+        if sys.is_finalizing():
+            return
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def backward(self, gradient):
         if not self.pointer:

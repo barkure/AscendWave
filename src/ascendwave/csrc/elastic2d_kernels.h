@@ -7,8 +7,13 @@ using namespace AscendC;
 
 namespace {
 
+#ifdef AW_ARCH_DAV3510
+constexpr int32_t E2_TILE = 2560;
+constexpr int32_t E2_WIN  = 3584;
+#else
 constexpr int32_t E2_TILE = 2048;
 constexpr int32_t E2_WIN  = 3072;
+#endif
 constexpr float E2_C1 = 9.0f / 8.0f;
 constexpr float E2_C2 = -1.0f / 24.0f;
 

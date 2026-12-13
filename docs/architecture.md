@@ -1,21 +1,25 @@
 # Architecture
 
-All six solvers share a unified layered architecture tailored to the Ascend 910B Da Vinci AIV (AI Vector Core) design:
+AscendWave organizes all six 2D/3D wave solvers into a unified three-tier stack tailored to Huawei Ascend Da Vinci AI Vector (AIV) cores across hardware generations (Atlas A2/A3 `DAV_2201` and Atlas A5 `DAV_3510`):
 
-1. **Python Front-End (`src/ascendwave/{scalar,maxwell,elastic}/`)**: validates runtime inputs, prepares extended grids and absorbing boundary profiles, and invokes `build/libascendwave.so` via `ctypes`.
-2. **Common Runtime (`src/ascendwave/common/`)**:
-   - `grid2d.py` / `grid3d.py`: 8-float (32-byte) aligned grid extension, cropping, and boundary gradient folding
-   - `checkpoint.py`: memory-aware checkpoint interval planner (`plan_checkpoint`)
-   - `runtime.py`: device discovery and shared-library loader
-3. **Native Ascend C Kernels & Host Drivers (`src/ascendwave/csrc/`)**:
-   - Shared headers: `runtime.h/.cpp`, `checkpoint.h`, `callback.h`, `ub_tile_copy.h` (multi-row UB sliding window and 32B-aligned transfers), `ub_tile_buffer.h`, `scalar_coeff_io.h`
-   - Acoustic: `scalar2d.cpp` + `scalar2d_{kernels,dispatch,4th_order_kernels}.h`; `scalar3d.cpp` + `scalar3d_{interior,zy_pml,general,source_receiver}_kernels.h`
-   - Electromagnetic: `maxwell2d.cpp` + `maxwell2d_kernels.h`; `maxwell3d.cpp` + `maxwell3d_kernels.h`
-   - Elastic: `elastic2d.cpp` + `elastic2d_kernels.h`; `elastic3d.cpp` + `elastic3d_kernels.h`
+1. **Python/NumPy Front-End (`src/ascendwave/{scalar,maxwell,elastic}/`)**: validates inputs, prepares padded grids and absorbing boundary profiles, exposes explicit forward and VJP (`backward`) calls, and manages deterministic device-memory release via context managers.
+2. **Host Runtime & Multi-NPU Orchestration (`src/ascendwave/`)**:
+   - `common/grid2d.py`, `common/grid3d.py`: 8-float (32-byte) aligned grid extension, cropping, and boundary gradient folding
+   - `common/checkpoint.py`: device-free $O(\sqrt{n_t})$ segmented checkpoint interval planner (`plan_checkpoint`)
+   - `common/runtime.py`: dynamic device capability discovery (`aclrtGetDeviceInfo`) and shared-library loader
+   - `shot_pool.py` & `distributed.py`: NUMA-pinned multi-process shot parallelism (`MultiNPUShotPool`) and HCCL AllReduce gradient synchronization
+   - `domain_decomp/`: native 3D Z-slab peer-to-peer (P2P) SDMA domain decomposition with boundary-first dual-stream compute/communication overlap
+   - `hybrid/`: 2D hybrid parallelism (`HybridParallelPool`, $P = P_s \times P_d$) combining shot groups with Z-slab P2P domain decomposition
+3. **Native Ascend C Kernels & C++ Host Drivers (`src/ascendwave/csrc/`)**:
+   - Runtime & collectives: `runtime.h/.cpp` (per-device locked `DevicePool` and dynamic core/UB queries), `hccl_comm.h/.cpp`, `checkpoint.h`, `callback.h`, `dd_common.h`, `ub_tile_copy.h`, `ub_tile_buffer.h`
+   - Acoustic: `scalar2d.cpp`, `scalar3d.cpp`, `scalar3d_dd_npu.cpp` + `scalar*kernels.h`
+   - Electromagnetic: `maxwell2d.cpp`, `maxwell3d.cpp`, `maxwell3d_dd_npu.cpp` + `maxwell*kernels.h`
+   - Elastic: `elastic2d.cpp`, `elastic3d.cpp`, `elastic3d_dd_npu.cpp` + `elastic*kernels.h`
 
-Key design principles:
-- **Runtime generality**: task partitioning, boundary strips, and x-tail masks are computed from runtime grid dimensions with no model-specific assumptions.
-- **On-chip UB sliding window & double buffering**: 48 AIV cores reuse multi-row windows in 192 KB per-core UB and overlap `MTE2`, `Vector`, and `MTE3` pipelines.
-- **Conflict-free adjoints**: gather-based adjoint stencils and spatially partitioned cross-shot gradient reduction eliminate cross-core atomic contention.
+## Key Design Principles
 
-CPU reference implementations under `tests/reference/` serve strictly as slow verification oracles and are never used in production execution.
+- **Cross-generation UB tiling & double buffering**: `scripts/build_ascendc.sh` automatically selects architecture-matched UB tile budgets (`192 KB` on `dav-2201`, `221 KB` usable on `dav-3510`), overlapping `MTE2` loads, `Vector` stencil execution, and `MTE3` write-backs across alternating UB buffer sets.
+- **Conflict-free gather adjoints**: two-stage local-staging and halo-gather adjoint stencils plus spatially partitioned cross-shot gradient accumulation eliminate cross-core atomic contention.
+- **Two-level latency hiding**: intra-core UB double buffering hides off-chip memory latency, while inter-NPU boundary-first dual-stream P2P Z-slab overlap hides SDMA halo transfers behind interior AIV computation.
+
+CPU reference implementations under `tests/reference/` serve strictly as verification oracles and are never invoked during NPU execution.

@@ -1,6 +1,6 @@
 """2D TMz Maxwell wave modelling on Ascend NPUs."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -33,12 +33,14 @@ class MaxwellResult:
     compute_seconds: float
     device_bytes: int
     callback_steps: int
-    _context: object = None
+    _context: object = field(default=None, repr=False)
     checkpoint_plan: object = None
 
     def backward(self, receiver_gradient):
         if not self.requires_grad or self._context is None:
-            raise RuntimeError("backward() requires maxwell2d(..., requires_grad=True)")
+            raise RuntimeError(
+                "backward() requires maxwell2d/maxwell3d(..., requires_grad=True)"
+            )
         grad = np.asarray(receiver_gradient, dtype=np.float32)
         if grad.shape != self.receivers.shape:
             raise ValueError(
@@ -185,6 +187,15 @@ def maxwell2d(
     """Run 2D TMz Maxwell forward (and optional adjoint) simulation on Ascend NPU."""
     if backend not in ("auto", "ascendc"):
         raise ValueError(f"Unsupported backend {backend!r} for maxwell2d; use 'auto' or 'ascendc'")
+    if (
+        isinstance(device, (bool, np.bool_))
+        or not isinstance(device, (int, np.integer))
+        or not 0 <= device < 2**31
+    ):
+        raise ValueError(
+            f"device must be a non-negative int32 integer, got {device!r}"
+        )
+    device = int(device)
     p = prepare_maxwell2d(
         epsilon_r,
         sigma,

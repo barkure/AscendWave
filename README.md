@@ -1,6 +1,8 @@
 # AscendWave
 
-Native Ascend C finite-difference wave modelling and full-waveform inversion (FWI) library for Huawei Ascend NPUs (Ascend 910B). All solvers execute in FP32 with 2nd-order leapfrog time integration, exact discrete adjoints (verified against FP64 central finite differences to `rtol < 1e-6`), and memory-aware checkpointing.
+Open-source, differentiable multi-physics wave modeling and full-waveform inversion (FWI) library built natively for Huawei Ascend NPUs (Atlas A2/A3 `DAV_2201` and Atlas A5 `DAV_3510` / Ascend 950PR) via CANN, Ascend C, SDMA, and HCCL.
+
+All six solvers execute in FP32 with second-order leapfrog time integration, conflict-free discrete adjoints, device-free $O(\sqrt{n_t})$ segmented checkpointing, and composable single- and multi-NPU execution.
 
 ## Solvers
 
@@ -10,31 +12,67 @@ Native Ascend C finite-difference wave modelling and full-waveform inversion (FW
 | Electromagnetic | `maxwell2d`, `maxwell3d` | 2nd-order Yee staggered grid + CPML | `epsilon_r`, `sigma`, `source_amplitudes` |
 | Elastic | `elastic2d`, `elastic3d` | 4th-order velocity-stress staggered grid + CPML / sponge | `lamb`, `mu`, `buoyancy`, `source_amplitudes` |
 
-Utilities: `ricker`, `vp_vs_rho_to_lame`, `CallbackState`. All solvers accept `requires_grad=True` and `checkpoint_interval`, and support context-manager cleanup:
+Utilities: `ricker`, `vp_vs_rho_to_lame`, `CallbackState`, `plan_checkpoint`, `MultiNPUShotPool`, `HybridParallelPool`.
+
+## Usage
+
+### Single-card FWI
 
 ```python
-from ascendwave import elastic3d
+import ascendwave as aw
 
-with elastic3d(..., requires_grad=True, checkpoint_interval=10) as res:
-    grad = res.backward(receiver_cotangent)
+with aw.elastic3d(
+    lamb, mu, b, grid_spacing=(dx, dx, dx), dt=dt,
+    source_amplitudes=wavelet, source_locations=src,
+    receiver_locations=rec, pml_width=10,
+    requires_grad=True, checkpoint_interval=10,
+) as res:
+    grad = res.backward(res.receivers - d_obs)
+```
+
+### Multi-NPU 2D Hybrid Parallelism (Shot × Z-Slab Domain Decomposition)
+
+```python
+from ascendwave import HybridParallelPool
+
+with HybridParallelPool(
+    devices=range(8), domain_size=2, pin_numa=True, backend="hccl",
+) as pool:
+    res = pool.run(
+        "elastic3d", (lamb, mu, b),
+        dict(grid_spacing=(dx, dx, dx), dt=dt,
+             source_amplitudes=wavelet, source_locations=src,
+             receiver_locations=rec, pml_width=10,
+             checkpoint_interval=10),
+        receiver_gradient=residual, overlap=True,
+    )
+    grad_lamb, grad_mu, grad_b = res.gradients
 ```
 
 ## Quick Start
 
 ```bash
-# Host unit tests and linter (83 CPU tests)
+# Host unit tests and linter (210 CPU tests)
 uv sync --all-groups --locked
 uv run pytest -q
 uv run ruff check src tests
 
-# Ascend NPU build and parity suite (CANN 9.0+, 34 NPU tests)
+# Build native Ascend C kernels (CANN 9.0+ with HCCL)
 source /usr/local/Ascend/cann/set_env.sh
-bash scripts/build_ascendc.sh
+bash scripts/build_ascendc.sh                       # Atlas A2/A3 (dav-2201, 192 KB UB)
+ASCENDWAVE_ARCH=dav-3510 bash scripts/build_ascendc.sh  # Atlas A5 / 950PR (dav-3510, 221 KB UB)
+
+# Verify device runtime, NPU parity (34 tests), and discrete adjoints (18 checks)
 uv run ascendwave doctor
 uv run pytest -m npu -q
+uv run python scripts/check_adjoint_dot_product.py --backend npu --eps 2e-2 --tol 1e-2
 ```
 
 ## Documentation
 
-- [Architecture](docs/architecture.md): Ascend C kernel organization, UB sliding window, double buffering, and conflict-free adjoints
-- [Performance](docs/performance.md): Ascend 910B2 vs RTX 4090 (Deepwave / PyTorch CUDA) benchmarks
+- [Architecture](docs/architecture.md): Cross-generation Da Vinci AIV runtime, UB sliding-window double buffering, conflict-free gather adjoints, checkpointing, and multi-NPU Z-slab / HCCL orchestration
+- [Performance](docs/performance.md): Single-card Ascend 910B2 & Ascend 950PR vs RTX 4090 (DeepGPR / Deepwave) benchmarks and 8-NPU scaling up to 8.00B cells
+
+## License
+
+MIT License (see [LICENSE](LICENSE)).

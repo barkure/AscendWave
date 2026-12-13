@@ -45,8 +45,13 @@ extern "C" __global__ __aicore__ void aw_scalar3_fwd_interior(
  int activeY = fwdHiY - fwdLoY;
  if (activeZ <= 0 || activeY <= 0) return;
 
+#ifdef AW_ARCH_DAV3510
+ constexpr int FINT_TILE = 2048;
+ constexpr int FINT_UWIN = 3072;
+#else
  constexpr int FINT_TILE = 1792;
  constexpr int FINT_UWIN = 2688;
+#endif
  TPipe pipe;
  TBuf<TPosition::VECCALC> uWinBuf, workBuf, outBuf;
  pipe.InitBuffer(uWinBuf, 2 * FINT_UWIN * sizeof(float));
@@ -573,7 +578,7 @@ extern "C" __global__ __aicore__ void aw_scalar3_fwd_x_pml_strips(
    int64_t at = shot * plane + local;
 
    if (useGatherStrip && axShiftCached) {
-    // ONLY 5 aligned 2D reads total (uWin, pXWin, zX, v2dt2, next_old) — ZERO z/y/prev reads!
+    // ONLY 5 aligned 2D reads total (uWin, pXWin, zX, v2dt2, next_old) -- ZERO z/y/prev reads!
     uint16_t blkLenPad = static_cast<uint16_t>(wPad / 8);
     uint16_t gmStridePad = static_cast<uint16_t>((pitch - wPad) / 8);
     DataCopyParams dpP(static_cast<uint16_t>(rows), blkLenPad, gmStridePad, 0);
@@ -811,8 +816,13 @@ extern "C" __global__ __aicore__ void aw_scalar3_adj_interior(
  int activeY = bwdHiY - bwdLoY;
  if (activeZ <= 0 || activeY <= 0) return;
 
+#ifdef AW_ARCH_DAV3510
+ constexpr int AINT_TILE = 1664;
+ constexpr int AINT_WIN = 2560;
+#else
  constexpr int AINT_TILE = 1408;
  constexpr int AINT_WIN = 2176;
+#endif
  TPipe pipe;
  TBuf<TPosition::VECCALC> lamWinBuf, matWinBuf, workBuf, idxBuf, outBuf, gradBuf;
  pipe.InitBuffer(lamWinBuf, 2 * AINT_WIN * sizeof(float));
@@ -1370,7 +1380,7 @@ extern "C" __global__ __aicore__ void aw_scalar3_adj_x_pml_strips(
    int64_t at = shot * plane + local;
 
    if (useGatherStrip) {
-    // ONLY 5 aligned 2D reads total (lamWin, matWin, pXWin, zXWin, lam_old) — ZERO z/y/prev reads!
+    // ONLY 5 aligned 2D reads total (lamWin, matWin, pXWin, zXWin, lam_old) -- ZERO z/y/prev reads!
     uint16_t blkLenPad = static_cast<uint16_t>(wPad / 8);
     uint16_t gmStridePad = static_cast<uint16_t>((pitch - wPad) / 8);
     int winN = rows * wPad;

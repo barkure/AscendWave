@@ -8,10 +8,17 @@ using namespace AscendC;
 namespace {
 
 constexpr int32_t M3_ALIGN = 8;
+#ifdef AW_ARCH_DAV3510
+constexpr int32_t M3_HTILE = 4608;
+constexpr int32_t M3_HWIN  = 5632;
+constexpr int32_t M3_ETILE = 3840;
+constexpr int32_t M3_EWIN  = 5120;
+#else
 constexpr int32_t M3_HTILE = 3072;
 constexpr int32_t M3_HWIN  = 4096;
 constexpr int32_t M3_ETILE = 3072;
 constexpr int32_t M3_EWIN  = 4096;
+#endif
 
 __aicore__ inline void aw_m3_copy_in(
     LocalTensor<float> dst,

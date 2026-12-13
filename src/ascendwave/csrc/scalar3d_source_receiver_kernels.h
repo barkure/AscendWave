@@ -3,7 +3,7 @@
 using namespace AscendC;
 
 // Fixed nami's four sparse exchanges. Pressure sources are represented here
-// before frontend scaling, so inject/source-gradient include -v²dt² and its VJP.
+// before frontend scaling, so inject/source-gradient include -v^2 dt^2 and its VJP.
 // Each shot has one block owner; duplicates within a shot accumulate serially.
 // coefficientCount is plane for a shared model or plane*shots for batched models.
 // Velocity gradients remain per shot; the host bridge reduces shared-model VJPs.

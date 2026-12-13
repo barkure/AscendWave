@@ -7,11 +7,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace {
-
-constexpr uint32_t E2_BLOCK_DIM = 48;
 
 struct E2Config {
     int32_t device;
@@ -29,23 +28,37 @@ struct E2Stats {
 };
 
 struct E2Pool {
-    std::vector<void*> ptrs;
+    int device = 0;
+    std::vector<std::pair<void*, size_t>> allocs;
     size_t total_bytes = 0;
+
+    E2Pool() = default;
+    E2Pool(const E2Pool&) = delete;
+    E2Pool& operator=(const E2Pool&) = delete;
+    ~E2Pool() noexcept { release(); }
 
     void* alloc(size_t bytes) {
         if (bytes == 0) bytes = 64;
-        void* p = nullptr;
-        ascendwave::check(aclrtMalloc(&p, bytes, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc e2");
-        ptrs.push_back(p);
+        ascendwave::DeviceGuard guard(device);
+        void* p = ascendwave::devicePool().acquire(device, bytes);
+        try {
+            allocs.push_back({p, bytes});
+        } catch (...) {
+            ascendwave::devicePool().release(device, p, bytes);
+            throw;
+        }
         total_bytes += bytes;
         return p;
     }
 
-    void release() {
-        for (void* p : ptrs) {
-            if (p) aclrtFree(p);
+    void release() noexcept {
+        if (!allocs.empty()) {
+            ascendwave::DeviceGuard guard(device, std::nothrow);
+            for (auto& kv : allocs) {
+                ascendwave::devicePool().release(device, kv.first, kv.second);
+            }
+            allocs.clear();
         }
-        ptrs.clear();
         total_bytes = 0;
     }
 };
@@ -64,23 +77,36 @@ struct E2Ring {
         nt = nt_;
         interval = interval_;
         field_bytes = field_bytes_;
+        size_t stride = (field_bytes + 256 + 255) & ~size_t(255);
         if (interval <= 0) {
             window_len = nt;
             hist.resize(nt);
+            auto* hbase = static_cast<uint8_t*>(
+                pool.alloc(static_cast<size_t>(nt) * 5 * stride));
             for (int32_t t = 0; t < nt; ++t) {
-                for (int k = 0; k < 5; ++k) hist[t][k] = pool.alloc(field_bytes + 256);
+                for (int k = 0; k < 5; ++k) {
+                    hist[t][k] = hbase + (static_cast<size_t>(t) * 5 + k) * stride;
+                }
             }
             active_start = 0;
         } else {
             int32_t n_ckpts = (nt + interval - 1) / interval;
             ckpts.resize(n_ckpts);
+            auto* cbase = static_cast<uint8_t*>(
+                pool.alloc(static_cast<size_t>(n_ckpts) * 13 * stride));
             for (int32_t c = 0; c < n_ckpts; ++c) {
-                for (int k = 0; k < 13; ++k) ckpts[c][k] = pool.alloc(field_bytes + 256);
+                for (int k = 0; k < 13; ++k) {
+                    ckpts[c][k] = cbase + (static_cast<size_t>(c) * 13 + k) * stride;
+                }
             }
             window_len = interval;
             hist.resize(window_len);
+            auto* hbase = static_cast<uint8_t*>(
+                pool.alloc(static_cast<size_t>(window_len) * 5 * stride));
             for (int32_t s = 0; s < window_len; ++s) {
-                for (int k = 0; k < 5; ++k) hist[s][k] = pool.alloc(field_bytes + 256);
+                for (int k = 0; k < 5; ++k) {
+                    hist[s][k] = hbase + (static_cast<size_t>(s) * 5 + k) * stride;
+                }
             }
             active_start = -1;
         }
@@ -141,6 +167,7 @@ struct E2Ring {
 
 struct E2Context {
     E2Config cfg;
+    uint32_t block_dim = 0;
     aclrtStream stream = nullptr;
     size_t plane_bytes = 0;
     size_t field_bytes = 0;
@@ -180,7 +207,7 @@ struct E2Context {
 
 static void e2_step_fwd(E2Context* ctx, int32_t t, bool cap, void* hist[5]) {
     const auto& c = ctx->cfg;
-    uint32_t bd = E2_BLOCK_DIM;
+    uint32_t bd = ctx->block_dim;
     float inv_dy = 1.0f / c.dy;
     float inv_dx = 1.0f / c.dx;
     int32_t plane = c.ny * c.pitch;
@@ -226,10 +253,11 @@ static void e2_step_fwd(E2Context* ctx, int32_t t, bool cap, void* hist[5]) {
 extern "C" void aw_e2_free(void* ptr) {
     if (!ptr) return;
     auto* ctx = static_cast<E2Context*>(ptr);
-    ascendwave::check(aclrtSetDevice(ctx->cfg.device), "aclrtSetDevice e2_free");
+    ascendwave::DeviceGuard deviceGuard(ctx->cfg.device, std::nothrow);
+    if (deviceGuard.ok() && ctx->stream) (void)aclrtSynchronizeStream(ctx->stream);
     ctx->ring.release();
     ctx->pool.release();
-    if (ctx->stream) aclrtDestroyStream(ctx->stream);
+    if (deviceGuard.ok() && ctx->stream) (void)aclrtDestroyStream(ctx->stream);
     delete ctx;
 }
 
@@ -248,10 +276,19 @@ extern "C" int aw_e2_forward(
     float* vy_final_host,
     E2Stats* stats,
     void** ctx_out) {
-    ascendwave::check(aclrtSetDevice(cfg->device), "aclrtSetDevice e2_fwd");
-    auto* ctx = new E2Context();
+    E2Context* ctx = nullptr;
+    try {
+    if (ctx_out) *ctx_out = nullptr;
+    ascendwave::initialize();
+    ascendwave::DeviceGuard deviceGuard(cfg->device);
+    ctx = new E2Context();
     ctx->cfg = *cfg;
     const auto& c = ctx->cfg;
+    ctx->pool.device = c.device;
+    ctx->ring.pool.device = c.device;
+    int32_t aiv_cores = ascendwave::queryDeviceInfo(c.device).aivCores;
+    if (aiv_cores < 1) throw std::runtime_error("no vector cores");
+    ctx->block_dim = static_cast<uint32_t>(aiv_cores);
     ascendwave::check(aclrtCreateStream(&ctx->stream), "aclrtCreateStream e2");
 
     size_t plane_elems = static_cast<size_t>(c.ny) * c.pitch;
@@ -323,7 +360,7 @@ extern "C" int aw_e2_forward(
     for (int32_t t = 0; t < c.nt; ++t) {
         if (t % c.receiver_stride == 0) {
             int32_t rec_t = t / c.receiver_stride;
-            aw_e2_record_kernel<<<E2_BLOCK_DIM, nullptr, ctx->stream>>>(
+            aw_e2_record_kernel<<<ctx->block_dim, nullptr, ctx->stream>>>(
                 (GM_ADDR)(ctx->vy), (GM_ADDR)(ctx->rec), (GM_ADDR)(out_dev),
                 c.shots, c.nr, c.sample_steps, rec_t, static_cast<int32_t>(plane_elems));
         }
@@ -353,6 +390,15 @@ extern "C" int aw_e2_forward(
         aw_e2_free(ctx);
     }
     return 0;
+    } catch (const std::exception& e) {
+        if (ctx) aw_e2_free(ctx);
+        std::fprintf(stderr, "[aw_e2_forward] error: %s\n", e.what());
+        return -1;
+    } catch (...) {
+        if (ctx) aw_e2_free(ctx);
+        std::fprintf(stderr, "[aw_e2_forward] unknown error\n");
+        return -1;
+    }
 }
 
 extern "C" int aw_e2_backward(
@@ -365,17 +411,20 @@ extern "C" int aw_e2_backward(
     float* gbx_host,
     float* gq_host,
     size_t grad_elems) {
+    try {
     auto* ctx = static_cast<E2Context*>(ptr);
     const auto& c = ctx->cfg;
-    ascendwave::check(aclrtSetDevice(c.device), "aclrtSetDevice e2_bwd");
+    ascendwave::DeviceGuard deviceGuard(c.device);
 
     size_t plane_elems = static_cast<size_t>(c.ny) * c.pitch;
     size_t plane_bytes = plane_elems * sizeof(float);
-    uint32_t bd = E2_BLOCK_DIM;
+    uint32_t bd = ctx->block_dim;
     float inv_dy = 1.0f / c.dy;
     float inv_dx = 1.0f / c.dx;
 
     E2Pool bpool;
+    bpool.device = c.device;
+    ascendwave::StreamSyncGuard bwdSync{ctx->stream, true};
     void* grad_dev  = bpool.alloc(grad_elems * sizeof(float));
     void* glamb_dev = bpool.alloc(plane_bytes);
     void* gmu_dev   = bpool.alloc(plane_bytes);
@@ -491,6 +540,7 @@ extern "C" int aw_e2_backward(
     }
 
     ascendwave::check(aclrtSynchronizeStream(ctx->stream), "sync e2 bwd");
+    bwdSync.armed = false;
     ascendwave::check(aclrtMemcpy(glamb_host, plane_bytes, glamb_dev, plane_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h glamb");
     ascendwave::check(aclrtMemcpy(gmu_host, plane_bytes, gmu_dev, plane_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h gmu");
     ascendwave::check(aclrtMemcpy(gmuxy_host, plane_bytes, gmuxy_dev, plane_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h gmuxy");
@@ -499,4 +549,11 @@ extern "C" int aw_e2_backward(
     ascendwave::check(aclrtMemcpy(gq_host, gq_bytes, gq_dev, gq_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h gq");
     bpool.release();
     return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[aw_e2_backward] error: %s\n", e.what());
+        return -1;
+    } catch (...) {
+        std::fprintf(stderr, "[aw_e2_backward] unknown error\n");
+        return -1;
+    }
 }

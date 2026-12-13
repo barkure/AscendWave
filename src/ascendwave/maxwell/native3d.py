@@ -1,6 +1,8 @@
 """3D Yee Maxwell C ABI."""
 
 import ctypes as ct
+import sys
+import threading
 from time import perf_counter
 
 import numpy as np
@@ -35,23 +37,27 @@ class Stats3D(ct.Structure):
     _fields_ = [("compute", ct.c_double), ("bytes", ct.c_uint64)]
 
 
+_LOCK = threading.Lock()
+
+
 def functions():
-    lib = _library()
-    if not getattr(lib, "_m3_configured", False):
-        version = getattr(lib, "aw_m3_checkpoint_abi", None)
-        if version is None:
-            raise RuntimeError("Rebuild Ascend C: 3D Maxwell checkpoint ABI is missing")
-        version.argtypes, version.restype = [], ct.c_int
-        if version() != 1:
-            raise RuntimeError("Rebuild Ascend C: incompatible 3D Maxwell checkpoint ABI")
-        lib.aw_m3_forward.argtypes = [ct.c_void_p] * 8 + [ct.c_size_t] + [ct.c_void_p] * 2
-        lib.aw_m3_forward.restype = ct.c_int
-        lib.aw_m3_backward.argtypes = [ct.c_void_p] * 9 + [ct.c_size_t]
-        lib.aw_m3_backward.restype = ct.c_int
-        lib.aw_m3_free.argtypes = [ct.c_void_p]
-        lib.aw_m3_free.restype = None
-        lib._m3_configured = True
-    return lib
+    with _LOCK:
+        lib = _library()
+        if not getattr(lib, "_m3_configured", False):
+            version = getattr(lib, "aw_m3_checkpoint_abi", None)
+            if version is None:
+                raise RuntimeError("Rebuild Ascend C: 3D Maxwell checkpoint ABI is missing")
+            version.argtypes, version.restype = [], ct.c_int
+            if version() != 1:
+                raise RuntimeError("Rebuild Ascend C: incompatible 3D Maxwell checkpoint ABI")
+            lib.aw_m3_forward.argtypes = [ct.c_void_p] * 8 + [ct.c_size_t] + [ct.c_void_p] * 2
+            lib.aw_m3_forward.restype = ct.c_int
+            lib.aw_m3_backward.argtypes = [ct.c_void_p] * 9 + [ct.c_size_t]
+            lib.aw_m3_backward.restype = ct.c_int
+            lib.aw_m3_free.argtypes = [ct.c_void_p]
+            lib.aw_m3_free.restype = None
+            lib._m3_configured = True
+        return lib
 
 
 class Context3D:
@@ -59,12 +65,17 @@ class Context3D:
         self.pointer, self.p = pointer, p
 
     def close(self):
-        if self.pointer:
+        if getattr(self, "pointer", None):
             functions().aw_m3_free(self.pointer)
             self.pointer = None
 
     def __del__(self):
-        self.close()
+        if sys.is_finalizing():
+            return
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def backward(self, gradient, result_cls):
         if self.pointer is None:

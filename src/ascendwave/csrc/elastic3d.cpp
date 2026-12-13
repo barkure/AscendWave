@@ -7,11 +7,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace {
-
-constexpr uint32_t E3_BLOCK_DIM = 48;
 
 struct E3Config {
     int32_t device;
@@ -29,23 +28,37 @@ struct E3Stats {
 };
 
 struct E3Pool {
-    std::vector<void*> ptrs;
+    int device = 0;
+    std::vector<std::pair<void*, size_t>> allocs;
     size_t total_bytes = 0;
+
+    E3Pool() = default;
+    E3Pool(const E3Pool&) = delete;
+    E3Pool& operator=(const E3Pool&) = delete;
+    ~E3Pool() noexcept { release(); }
 
     void* alloc(size_t bytes) {
         if (bytes == 0) bytes = 64;
-        void* p = nullptr;
-        ascendwave::check(aclrtMalloc(&p, bytes, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc e3");
-        ptrs.push_back(p);
+        ascendwave::DeviceGuard guard(device);
+        void* p = ascendwave::devicePool().acquire(device, bytes);
+        try {
+            allocs.push_back({p, bytes});
+        } catch (...) {
+            ascendwave::devicePool().release(device, p, bytes);
+            throw;
+        }
         total_bytes += bytes;
         return p;
     }
 
-    void release() {
-        for (void* p : ptrs) {
-            if (p) aclrtFree(p);
+    void release() noexcept {
+        if (!allocs.empty()) {
+            ascendwave::DeviceGuard guard(device, std::nothrow);
+            for (auto& kv : allocs) {
+                ascendwave::devicePool().release(device, kv.first, kv.second);
+            }
+            allocs.clear();
         }
-        ptrs.clear();
         total_bytes = 0;
     }
 };
@@ -64,23 +77,36 @@ struct E3Ring {
         nt = nt_;
         interval = interval_;
         field_bytes = field_bytes_;
+        size_t stride = (field_bytes + 256 + 255) & ~size_t(255);
         if (interval <= 0) {
             window_len = nt;
             hist.resize(nt);
+            auto* hbase = static_cast<uint8_t*>(
+                pool.alloc(static_cast<size_t>(nt) * 9 * stride));
             for (int32_t t = 0; t < nt; ++t) {
-                for (int k = 0; k < 9; ++k) hist[t][k] = pool.alloc(field_bytes + 256);
+                for (int k = 0; k < 9; ++k) {
+                    hist[t][k] = hbase + (static_cast<size_t>(t) * 9 + k) * stride;
+                }
             }
             active_start = 0;
         } else {
             int32_t n_ckpts = (nt + interval - 1) / interval;
             ckpts.resize(n_ckpts);
+            auto* cbase = static_cast<uint8_t*>(
+                pool.alloc(static_cast<size_t>(n_ckpts) * 9 * stride));
             for (int32_t c = 0; c < n_ckpts; ++c) {
-                for (int k = 0; k < 9; ++k) ckpts[c][k] = pool.alloc(field_bytes + 256);
+                for (int k = 0; k < 9; ++k) {
+                    ckpts[c][k] = cbase + (static_cast<size_t>(c) * 9 + k) * stride;
+                }
             }
             window_len = interval;
             hist.resize(window_len);
+            auto* hbase = static_cast<uint8_t*>(
+                pool.alloc(static_cast<size_t>(window_len) * 9 * stride));
             for (int32_t s = 0; s < window_len; ++s) {
-                for (int k = 0; k < 9; ++k) hist[s][k] = pool.alloc(field_bytes + 256);
+                for (int k = 0; k < 9; ++k) {
+                    hist[s][k] = hbase + (static_cast<size_t>(s) * 9 + k) * stride;
+                }
             }
             active_start = -1;
         }
@@ -149,6 +175,7 @@ struct E3Ring {
 
 struct E3Context {
     E3Config cfg;
+    uint32_t block_dim = 0;
     aclrtStream stream = nullptr;
     size_t vol_bytes = 0;
     size_t field_bytes = 0;
@@ -186,7 +213,7 @@ struct E3Context {
 
 static void e3_step_fwd(E3Context* ctx, int32_t t, bool cap, void* hist[9]) {
     const auto& c = ctx->cfg;
-    uint32_t bd = E3_BLOCK_DIM;
+    uint32_t bd = ctx->block_dim;
     float inv_dz = 1.0f / c.dz;
     float inv_dy = 1.0f / c.dy;
     float inv_dx = 1.0f / c.dx;
@@ -235,10 +262,11 @@ static void e3_step_fwd(E3Context* ctx, int32_t t, bool cap, void* hist[9]) {
 extern "C" void aw_e3_free(void* ptr) {
     if (!ptr) return;
     auto* ctx = static_cast<E3Context*>(ptr);
-    ascendwave::check(aclrtSetDevice(ctx->cfg.device), "aclrtSetDevice e3_free");
+    ascendwave::DeviceGuard deviceGuard(ctx->cfg.device, std::nothrow);
+    if (deviceGuard.ok() && ctx->stream) (void)aclrtSynchronizeStream(ctx->stream);
     ctx->ring.release();
     ctx->pool.release();
-    if (ctx->stream) aclrtDestroyStream(ctx->stream);
+    if (deviceGuard.ok() && ctx->stream) (void)aclrtDestroyStream(ctx->stream);
     delete ctx;
 }
 
@@ -260,10 +288,19 @@ extern "C" int aw_e3_forward(
     float* vz_final_host,
     E3Stats* stats,
     void** ctx_out) {
-    ascendwave::check(aclrtSetDevice(cfg->device), "aclrtSetDevice e3_fwd");
-    auto* ctx = new E3Context();
+    E3Context* ctx = nullptr;
+    try {
+    if (ctx_out) *ctx_out = nullptr;
+    ascendwave::initialize();
+    ascendwave::DeviceGuard deviceGuard(cfg->device);
+    ctx = new E3Context();
     ctx->cfg = *cfg;
     const auto& c = ctx->cfg;
+    ctx->pool.device = c.device;
+    ctx->ring.pool.device = c.device;
+    int32_t aiv_cores = ascendwave::queryDeviceInfo(c.device).aivCores;
+    if (aiv_cores < 1) throw std::runtime_error("no vector cores");
+    ctx->block_dim = static_cast<uint32_t>(aiv_cores);
     ascendwave::check(aclrtCreateStream(&ctx->stream), "aclrtCreateStream e3");
 
     size_t vol_elems = static_cast<size_t>(c.nz) * c.ny * c.pitch;
@@ -336,7 +373,7 @@ extern "C" int aw_e3_forward(
     for (int32_t t = 0; t < c.nt; ++t) {
         if (t % c.receiver_stride == 0) {
             int32_t rec_t = t / c.receiver_stride;
-            aw_e3_record_kernel<<<E3_BLOCK_DIM, nullptr, ctx->stream>>>(
+            aw_e3_record_kernel<<<ctx->block_dim, nullptr, ctx->stream>>>(
                 (GM_ADDR)(ctx->vz), (GM_ADDR)(ctx->rec), (GM_ADDR)(out_dev),
                 c.shots, c.nr, c.sample_steps, rec_t, static_cast<int32_t>(vol_elems));
         }
@@ -366,6 +403,15 @@ extern "C" int aw_e3_forward(
         aw_e3_free(ctx);
     }
     return 0;
+    } catch (const std::exception& e) {
+        if (ctx) aw_e3_free(ctx);
+        std::fprintf(stderr, "[aw_e3_forward] error: %s\n", e.what());
+        return -1;
+    } catch (...) {
+        if (ctx) aw_e3_free(ctx);
+        std::fprintf(stderr, "[aw_e3_forward] unknown error\n");
+        return -1;
+    }
 }
 
 extern "C" int aw_e3_backward(
@@ -381,18 +427,21 @@ extern "C" int aw_e3_backward(
     float* gbx_host,
     float* gq_host,
     size_t grad_elems) {
+    try {
     auto* ctx = static_cast<E3Context*>(ptr);
     const auto& c = ctx->cfg;
-    ascendwave::check(aclrtSetDevice(c.device), "aclrtSetDevice e3_bwd");
+    ascendwave::DeviceGuard deviceGuard(c.device);
 
     size_t vol_elems = static_cast<size_t>(c.nz) * c.ny * c.pitch;
     size_t vol_bytes = vol_elems * sizeof(float);
-    uint32_t bd = E3_BLOCK_DIM;
+    uint32_t bd = ctx->block_dim;
     float inv_dz = 1.0f / c.dz;
     float inv_dy = 1.0f / c.dy;
     float inv_dx = 1.0f / c.dx;
 
     E3Pool bpool;
+    bpool.device = c.device;
+    ascendwave::StreamSyncGuard bwdSync{ctx->stream, true};
     void* grad_dev  = bpool.alloc(grad_elems * sizeof(float));
     void* glamb_dev = bpool.alloc(vol_bytes + 256);
     void* gmu_dev   = bpool.alloc(vol_bytes + 256);
@@ -519,6 +568,7 @@ extern "C" int aw_e3_backward(
     }
 
     ascendwave::check(aclrtSynchronizeStream(ctx->stream), "sync e3 bwd");
+    bwdSync.armed = false;
     ascendwave::check(aclrtMemcpy(glamb_host, vol_bytes, glamb_dev, vol_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h glamb");
     ascendwave::check(aclrtMemcpy(gmu_host, vol_bytes, gmu_dev, vol_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h gmu");
     ascendwave::check(aclrtMemcpy(gmuzy_host, vol_bytes, gmuzy_dev, vol_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h gmuzy");
@@ -530,4 +580,11 @@ extern "C" int aw_e3_backward(
     ascendwave::check(aclrtMemcpy(gq_host, gq_bytes, gq_dev, gq_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h gq");
     bpool.release();
     return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[aw_e3_backward] error: %s\n", e.what());
+        return -1;
+    } catch (...) {
+        std::fprintf(stderr, "[aw_e3_backward] unknown error\n");
+        return -1;
+    }
 }

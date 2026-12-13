@@ -1,7 +1,8 @@
 """Exact segment replay and device-free memory planning."""
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from math import prod
+from math import floor, fsum, isfinite, prod
 
 import numpy as np
 
@@ -273,3 +274,189 @@ def validate_sampling(sample_steps):
     if sample_steps >= 2**31:
         raise ValueError("sample_steps must fit int32")
     return sample_steps
+
+
+def _as_sequence(name, value):
+    if isinstance(value, (str, bytes, bytearray)):
+        raise ValueError(f"{name} must be a sequence")
+    try:
+        return tuple(value)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be a sequence") from exc
+
+
+@dataclass(frozen=True)
+class ShotShardPlan:
+    rank: int
+    device: int
+    shot_start: int
+    shot_stop: int
+    num_shots: int
+    plan: CheckpointPlan | None
+
+    @property
+    def shot_slice(self) -> slice:
+        return slice(self.shot_start, self.shot_stop)
+
+    @property
+    def active(self) -> bool:
+        return self.num_shots > 0
+
+
+@dataclass(frozen=True)
+class DistributedCheckpointPlan:
+    total_shots: int
+    active_ranks: int
+    world_size: int
+    shards: tuple[ShotShardPlan, ...]
+    max_peak_bytes: int
+    aggregate_peak_bytes: int
+
+
+def partition_shots(
+    total_shots: int,
+    world_size: int,
+    *,
+    weights: Sequence[float] | None = None,
+) -> tuple[slice, ...]:
+    """Split ``total_shots`` into ``world_size`` contiguous slices.
+
+    Unweighted partitions differ by at most one shot, placing larger shards on
+    lower ranks. Weighted partitions use the largest-remainder method with
+    strictly positive finite weights. When ``total_shots < world_size``,
+    trailing inactive ranks receive empty ``slice(end, end)`` entries.
+    """
+    total = _positive_int("total_shots", total_shots)
+    size = _positive_int("world_size", world_size)
+    if weights is None:
+        base, rem = divmod(total, size)
+        counts = [base + (1 if rank < rem else 0) for rank in range(size)]
+    else:
+        raw = _as_sequence("weights", weights)
+        if len(raw) != size:
+            raise ValueError("weights length must match world_size")
+        parsed = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, (bool, np.bool_)) or not isinstance(
+                item, (int, float, np.integer, np.floating)
+            ):
+                raise ValueError(f"weights[{idx}] must be a positive finite number")
+            val = float(item)
+            if not isfinite(val) or val <= 0.0:
+                raise ValueError(f"weights[{idx}] must be a positive finite number")
+            parsed.append(val)
+        max_weight = max(parsed)
+        scaled = [val / max_weight for val in parsed]
+        weight_sum = fsum(scaled)
+        exact = [total * (val / weight_sum) for val in scaled]
+        counts = [int(floor(val)) for val in exact]
+        remainder = total - sum(counts)
+        if remainder > 0:
+            order = sorted(
+                range(size),
+                key=lambda i: (-(exact[i] - counts[i]), -scaled[i], i),
+            )
+            for idx in order[:remainder]:
+                counts[idx] += 1
+        elif remainder < 0:
+            order = sorted(
+                (i for i in range(size) if counts[i] > 0),
+                key=lambda i: (exact[i] - counts[i], scaled[i], -i),
+            )
+            for idx in order[:-remainder]:
+                counts[idx] -= 1
+
+    slices = []
+    offset = 0
+    for count in counts:
+        stop = offset + count
+        slices.append(slice(offset, stop))
+        offset = stop
+    return tuple(slices)
+
+
+def plan_distributed_checkpoint(
+    total_shots: int,
+    plan_for_shots: Callable[[int, int | None, int | None], CheckpointPlan | None],
+    *,
+    devices: Sequence[int] | None = None,
+    world_size: int | None = None,
+    budgets: Sequence[int | None] | None = None,
+    weights: Sequence[float] | None = None,
+    interval: int | None = None,
+) -> DistributedCheckpointPlan:
+    """Jointly partition shots across devices and run per-shard planning.
+
+    Calls ``plan_for_shots(num_shots, budget_bytes, interval)`` for each active
+    rank where ``num_shots > 0``. Inactive ranks receive ``plan=None``.
+    """
+    total = _positive_int("total_shots", total_shots)
+    if not callable(plan_for_shots):
+        raise TypeError("plan_for_shots must be callable")
+    if devices is None and world_size is None:
+        raise ValueError("either devices or world_size must be provided")
+    if devices is not None:
+        raw_devices = _as_sequence("devices", devices)
+        if not raw_devices:
+            raise ValueError("devices must not be empty")
+        device_tuple = tuple(
+            _positive_int(f"devices[{idx}]", dev, zero=True)
+            for idx, dev in enumerate(raw_devices)
+        )
+        if len(set(device_tuple)) != len(device_tuple):
+            raise ValueError("devices must not contain duplicates")
+        if world_size is not None:
+            size = _positive_int("world_size", world_size)
+            if len(device_tuple) != size:
+                raise ValueError("devices length must match world_size")
+        else:
+            size = len(device_tuple)
+    else:
+        size = _positive_int("world_size", world_size)
+        device_tuple = tuple(range(size))
+
+    if budgets is None:
+        budget_tuple = (None,) * size
+    else:
+        raw_budgets = _as_sequence("budgets", budgets)
+        if len(raw_budgets) != size:
+            raise ValueError("budgets length must match world_size")
+        budget_tuple = tuple(
+            None if item is None else _positive_int(f"budgets[{idx}]", item)
+            for idx, item in enumerate(raw_budgets)
+        )
+
+    if interval is not None:
+        interval = _positive_int("checkpoint_interval", interval, zero=True)
+
+    slices = partition_shots(total, size, weights=weights)
+    shards = []
+    for rank, (dev, sl, budget) in enumerate(
+        zip(device_tuple, slices, budget_tuple, strict=True)
+    ):
+        num_shots = sl.stop - sl.start
+        plan = None if num_shots == 0 else plan_for_shots(num_shots, budget, interval)
+        shards.append(
+            ShotShardPlan(
+                rank=rank,
+                device=dev,
+                shot_start=sl.start,
+                shot_stop=sl.stop,
+                num_shots=num_shots,
+                plan=plan,
+            )
+        )
+
+    shard_tuple = tuple(shards)
+    active_ranks = sum(1 for shard in shard_tuple if shard.num_shots > 0)
+    peaks = [
+        shard.plan.estimated_peak_bytes for shard in shard_tuple if shard.plan is not None
+    ]
+    return DistributedCheckpointPlan(
+        total_shots=total,
+        active_ranks=active_ranks,
+        world_size=size,
+        shards=shard_tuple,
+        max_peak_bytes=max(peaks, default=0),
+        aggregate_peak_bytes=sum(peaks),
+    )

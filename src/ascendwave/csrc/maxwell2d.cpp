@@ -12,26 +12,38 @@
 
 namespace {
 
-constexpr uint32_t M2_BLOCK_DIM = 48;
-
 struct M2Pool {
+    int device = 0;
     std::vector<std::pair<void*, size_t>> allocs;
     uint64_t total_bytes = 0;
 
+    M2Pool() = default;
+    M2Pool(const M2Pool&) = delete;
+    M2Pool& operator=(const M2Pool&) = delete;
+    ~M2Pool() noexcept { release(); }
+
     void* alloc(size_t bytes) {
         if (bytes == 0) bytes = 32;
-        void* p = nullptr;
-        ascendwave::check(aclrtMalloc(&p, bytes, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc");
-        allocs.push_back({p, bytes});
+        ascendwave::DeviceGuard guard(device);
+        void* p = ascendwave::devicePool().acquire(device, bytes);
+        try {
+            allocs.push_back({p, bytes});
+        } catch (...) {
+            ascendwave::devicePool().release(device, p, bytes);
+            throw;
+        }
         total_bytes += bytes;
         return p;
     }
 
-    void release() {
-        for (auto& kv : allocs) {
-            aclrtFree(kv.first);
+    void release() noexcept {
+        if (!allocs.empty()) {
+            ascendwave::DeviceGuard guard(device, std::nothrow);
+            for (auto& kv : allocs) {
+                ascendwave::devicePool().release(device, kv.first, kv.second);
+            }
+            allocs.clear();
         }
-        allocs.clear();
         total_bytes = 0;
     }
 };
@@ -120,6 +132,7 @@ struct M2Stats {
 
 struct M2Context {
     M2Config cfg{};
+    uint32_t block_dim = 0;
     aclrtStream stream{};
     M2Pool pool{};
     void *ca{}, *cb{}, *profiles{};
@@ -132,7 +145,7 @@ struct M2Context {
 
 static inline void m2_step_fwd(M2Context* ctx, int32_t t, bool capture, void* ez_prev, void* ez_after) {
     const auto& c = ctx->cfg;
-    uint32_t bd = M2_BLOCK_DIM;
+    uint32_t bd = ctx->block_dim;
     float inv_dy = 1.0f / c.dy;
     float inv_dx = 1.0f / c.dx;
 
@@ -172,10 +185,11 @@ extern "C" int aw_m2_checkpoint_abi() { return 1; }
 extern "C" void aw_m2_free(void* ptr) {
     if (!ptr) return;
     auto* ctx = static_cast<M2Context*>(ptr);
-    aclrtSetDevice(ctx->cfg.device);
+    ascendwave::DeviceGuard deviceGuard(ctx->cfg.device, std::nothrow);
+    if (deviceGuard.ok() && ctx->stream) (void)aclrtSynchronizeStream(ctx->stream);
     ctx->ring.release();
     ctx->pool.release();
-    if (ctx->stream) aclrtDestroyStream(ctx->stream);
+    if (deviceGuard.ok() && ctx->stream) (void)aclrtDestroyStream(ctx->stream);
     delete ctx;
 }
 
@@ -192,11 +206,19 @@ extern "C" int aw_m2_forward(
     size_t out_elems,
     void** ctx_out,
     M2Stats* stats) {
+    M2Context* ctx = nullptr;
+    try {
+    if (ctx_out) *ctx_out = nullptr;
     ascendwave::initialize();
-    auto* ctx = new M2Context();
+    ascendwave::DeviceGuard deviceGuard(cfg->device);
+    ctx = new M2Context();
     ctx->cfg = *cfg;
     const auto& c = ctx->cfg;
-    ascendwave::check(aclrtSetDevice(c.device), "aclrtSetDevice");
+    ctx->pool.device = c.device;
+    ctx->ring.pool.device = c.device;
+    int32_t aiv_cores = ascendwave::queryDeviceInfo(c.device).aivCores;
+    if (aiv_cores < 1) throw std::runtime_error("no vector cores");
+    ctx->block_dim = static_cast<uint32_t>(aiv_cores);
     ascendwave::check(aclrtCreateStream(&ctx->stream), "aclrtCreateStream");
 
     size_t plane_elems = static_cast<size_t>(c.ny) * c.pitch;
@@ -253,7 +275,7 @@ extern "C" int aw_m2_forward(
     for (int32_t t = 0; t < c.nt; ++t) {
         if (t % c.receiver_stride == 0) {
             int32_t rec_t = t / c.receiver_stride;
-            aw_m2_record_kernel<<<M2_BLOCK_DIM, nullptr, ctx->stream>>>(
+            aw_m2_record_kernel<<<ctx->block_dim, nullptr, ctx->stream>>>(
                 (GM_ADDR)(ctx->ez), (GM_ADDR)(ctx->rec), (GM_ADDR)(out_dev),
                 c.shots, c.nr, c.sample_steps, rec_t, static_cast<int32_t>(plane_elems));
         }
@@ -282,6 +304,15 @@ extern "C" int aw_m2_forward(
         aw_m2_free(ctx);
     }
     return 0;
+    } catch (const std::exception& e) {
+        if (ctx) aw_m2_free(ctx);
+        std::fprintf(stderr, "[aw_m2_forward] error: %s\n", e.what());
+        return -1;
+    } catch (...) {
+        if (ctx) aw_m2_free(ctx);
+        std::fprintf(stderr, "[aw_m2_forward] unknown error\n");
+        return -1;
+    }
 }
 
 extern "C" int aw_m2_backward(
@@ -295,18 +326,21 @@ extern "C" int aw_m2_backward(
     float* gsig_host,
     float* gq_host,
     size_t grad_elems) {
+    try {
     auto* ctx = static_cast<M2Context*>(ptr);
     const auto& c = ctx->cfg;
-    ascendwave::check(aclrtSetDevice(c.device), "aclrtSetDevice");
+    ascendwave::DeviceGuard deviceGuard(c.device);
 
     size_t plane_elems = static_cast<size_t>(c.ny) * c.pitch;
     size_t plane_bytes = plane_elems * sizeof(float);
     size_t field_elems = static_cast<size_t>(c.shots) * plane_elems;
-    uint32_t bd = M2_BLOCK_DIM;
+    uint32_t bd = ctx->block_dim;
     float inv_dy = 1.0f / c.dy;
     float inv_dx = 1.0f / c.dx;
 
     M2Pool bpool;
+    bpool.device = c.device;
+    ascendwave::StreamSyncGuard bwdSync{ctx->stream, true};
     void* grad_dev     = bpool.alloc(grad_elems * sizeof(float));
     void* dca_deps_dev = bpool.alloc(plane_bytes);
     void* dca_dsig_dev = bpool.alloc(plane_bytes);
@@ -408,9 +442,17 @@ extern "C" int aw_m2_backward(
     }
 
     ascendwave::check(aclrtSynchronizeStream(ctx->stream), "sync bwd");
+    bwdSync.armed = false;
     ascendwave::check(aclrtMemcpy(geps_host, plane_bytes, geps_dev, plane_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h geps");
     ascendwave::check(aclrtMemcpy(gsig_host, plane_bytes, gsig_dev, plane_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h gsig");
     ascendwave::check(aclrtMemcpy(gq_host, static_cast<size_t>(c.shots) * c.ns * c.nt * sizeof(float), gq_dev, static_cast<size_t>(c.shots) * c.ns * c.nt * sizeof(float), ACL_MEMCPY_DEVICE_TO_HOST), "d2h gq");
     bpool.release();
     return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[aw_m2_backward] error: %s\n", e.what());
+        return -1;
+    } catch (...) {
+        std::fprintf(stderr, "[aw_m2_backward] unknown error\n");
+        return -1;
+    }
 }

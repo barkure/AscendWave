@@ -80,6 +80,55 @@ def test_elastic3d_cpu_checkpoint_matches_full():
     np.testing.assert_allclose(g1.source_amplitudes, g0.source_amplitudes, rtol=1e-5, atol=1e-6)
 
 
+def test_elastic3d_stagger_helpers_exact_adjoint():
+    from ascendwave.elastic.elastic3d import (
+        _fold_staggered_elastic3d_gradients,
+        _stagger_elastic3d_materials,
+    )
+
+    rng = np.random.default_rng(99)
+    lz, ly, lx, pitch = 7, 8, 9, 16
+    mu_p = np.zeros((lz, ly, pitch), dtype=np.float64)
+    b_p = np.zeros((lz, ly, pitch), dtype=np.float64)
+    mu_p[:, :, :lx] = rng.normal(size=(lz, ly, lx))
+    b_p[:, :, :lx] = rng.normal(size=(lz, ly, lx))
+
+    muzy, muzx, muyx, bz, by, bx = _stagger_elastic3d_materials(
+        mu_p, b_p, (lz, ly, lx), dtype=np.float64
+    )
+    # Padding columns beyond lx must remain exact zeros.
+    for arr in (muzy, muzx, muyx, bz, by, bx):
+        assert np.all(arr[:, :, lx:] == 0.0)
+
+    gmu = rng.normal(size=(lz, ly, pitch))
+    gmuzy = rng.normal(size=(lz, ly, pitch))
+    gmuzx = rng.normal(size=(lz, ly, pitch))
+    gmuyx = rng.normal(size=(lz, ly, pitch))
+    gbz = rng.normal(size=(lz, ly, pitch))
+    gby = rng.normal(size=(lz, ly, pitch))
+    gbx = rng.normal(size=(lz, ly, pitch))
+    # Clear corner overlap indices where both last-row and last-col assign mu_p
+    # (matching existing forward boundary convention tested by finite-diff adjoint).
+    gmuzy[-1, -1, :] = 0.0
+    gmuzx[-1, :, lx - 1] = 0.0
+    gmuyx[:, -1, lx - 1] = 0.0
+
+    gm, gb = _fold_staggered_elastic3d_gradients(
+        gmu, gmuzy, gmuzx, gmuyx, gbz, gby, gbx, logical_shape=(lz, ly, lx)
+    )
+    lhs = float(
+        np.sum(mu_p[:, :, :lx] * gmu[:, :, :lx])
+        + np.sum(muzy[:, :, :lx] * gmuzy[:, :, :lx])
+        + np.sum(muzx[:, :, :lx] * gmuzx[:, :, :lx])
+        + np.sum(muyx[:, :, :lx] * gmuyx[:, :, :lx])
+        + np.sum(bz[:, :, :lx] * gbz[:, :, :lx])
+        + np.sum(by[:, :, :lx] * gby[:, :, :lx])
+        + np.sum(bx[:, :, :lx] * gbx[:, :, :lx])
+    )
+    rhs = float(np.sum(mu_p[:, :, :lx] * gm) + np.sum(b_p[:, :, :lx] * gb))
+    assert np.isclose(lhs, rhs, rtol=1e-13, atol=1e-13), f"lhs={lhs} vs rhs={rhs}"
+
+
 @pytest.mark.npu
 @pytest.mark.parametrize(
     "shape,widths,ckpt",

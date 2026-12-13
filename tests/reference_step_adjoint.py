@@ -2,7 +2,7 @@
 
 Test support only: periodic shift notation is valid on zero-halo padded states.
 This does not execute Ascend C or provide a CPU solver backend.
-CPML coefficients are held fixed when differentiating c0=v²dt².
+CPML coefficients are held fixed when differentiating c0=v^2 * dt^2.
 """
 
 import numpy as np

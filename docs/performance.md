@@ -1,41 +1,50 @@
 # Performance
 
-All NPU measurements were collected on a single **Ascend 910B2** (`dav-2201`, 64 GB HBM, CANN 9.0.0, FP32) and compared against an **NVIDIA RTX 4090** (24 GB, PyTorch 2.6 CUDA / Deepwave 0.1.0, FP32).
+All solvers are evaluated in IEEE-754 single precision (FP32) on:
+- **8× Ascend 910B2** (`DAV_2201`, 48 AIV / 24 AIC per card, 64 GB HBM2e/card, 512 GB aggregate, 8×8 HCCS mesh, CANN 9.0.0)
+- **1× Ascend 950PR** (`DAV_3510`, 56 AIV / 28 AIC, 128 GB HiBL 1.0, 248 KB physical / 221 KB usable UB, CANN 9.2.2)
+- **1× NVIDIA RTX 4090** (48 GB GDDR6X, CUDA 12.4, PyTorch 2.6, DeepGPR / Deepwave)
 
-## 1. Acoustic (`scalar2d` / `scalar3d`)
+## 1. Single-Card Cross-Generation & GPU Comparison (`pml=10`)
 
-- **3D Acoustic (`128 × 128 × 128`, `16 × 16` survey, `nt=100`, 4th-order + CPML)**:
-  - Forward: `0.029 s` (end-to-end wall `0.11 s`)
-  - Forward + Backward (`requires_grad=True`): `0.088 s`
+| Solver & Mode | Grid | Shots × Rec. | `nt` | `k` | Ascend 910B2 | Ascend 950PR | RTX 4090 |
+| --- | --- | :---: | :---: | :---: | ---: | ---: | ---: |
+| `maxwell3d` Fwd (vs DeepGPR) | `100³` | `50 × 400` | 200 | -- | 1.6785 s (2.32 GB) | **1.0753 s** (2.32 GB) | 2.6693 s (2.76 GB) |
+| `maxwell3d` Fwd (vs DeepGPR) | `100×200²` | `32 × 400` | 200 | -- | 3.5044 s (4.72 GB) | **2.3564 s** (4.72 GB) | 5.4272 s (5.54 GB) |
+| `maxwell3d` Fwd (vs DeepGPR) | `187×201²` | `32 × 400` | 100 | -- | 3.6963 s (8.11 GB) | **2.1964 s** (8.11 GB) | 4.3612 s (9.23 GB) |
+| `maxwell3d` Fwd+Bwd (vs DeepGPR) | `100³` | `50 × 400` | 100 | 20 | 5.0962 s (59.46 GB) | **2.8059 s** (59.46 GB) | OOM |
+| `elastic3d` Fwd (vs Deepwave) | `100³` | `32 × 400` | 100 | -- | 0.9009 s (2.34 GB) | **0.6503 s** (2.34 GB) | 1.3832 s (7.20 GB) |
+| `elastic3d` Fwd (vs Deepwave) | `100×200²` | `16 × 400` | 100 | -- | 1.3847 s (3.79 GB) | **1.1306 s** (3.79 GB) | 2.2566 s (11.50 GB) |
+| `elastic3d` Fwd (vs Deepwave) | `187×201²` | `16 × 400` | 100 | -- | 2.5679 s (6.70 GB) | **2.1218 s** (6.70 GB) | 3.5157 s (19.29 GB) |
+| `elastic3d` Fwd+Bwd (vs Deepwave) | `100³` | `16 × 400` | 50 | 10 | 2.0550 s (18.20 GB) | **0.7908 s** (18.20 GB) | 1.7632 s (38.84 GB) |
 
-## 2. Electromagnetic (`maxwell2d` / `maxwell3d`, 2nd-order Yee + CPML)
+- On Ascend 910B2, fused 3D acoustic kernels run **28.9×** faster than eager PyTorch-NPU (`1235` vs `42.7` GFLOP/s).
+- On Ascend 950PR with architecture-matched 221 KB UB tiling, AscendWave outperforms RTX 4090 by **1.66×–2.48×** across all eight workloads and executes single-card `1000³` (1.00B cells, 72.73 GB) `scalar3d` forward modeling in `3.3124 s`.
 
-| Solver & Grid (`pml=10`) | Shots × Receivers | `nt` | Ascend 910B2 | RTX 4090 (PyTorch CUDA) |
-| --- | --- | ---: | ---: | --- |
-| `maxwell2d` Fwd+Bwd `(220, 120)` | `50 × 200` | 200 (`ckpt=20`) | **0.3056 s** | 0.4546 s (2.85 GB) |
-| `maxwell2d` Fwd+Bwd `(351, 1001)` | `50 × 200` | 200 (`ckpt=20`) | **4.1792 s** | OOM (>24 GB) |
-| `maxwell3d` Fwd `(100, 100, 100)` | `50 × 400` | 200 | **1.6785 s** | 5.9921 s (2.91 GB) |
-| `maxwell3d` Fwd `(100, 200, 200)` | `32 × 400` | 200 | **3.5044 s** | 15.8452 s |
-| `maxwell3d` Fwd Overthrust `(187, 201, 201)` | `32 × 400` | 100 | **3.6963 s** | 12.9260 s (11.83 GB) |
-| `maxwell3d` Fwd `(256, 256, 256)` | `16 × 400` | 100 | **4.2926 s** | 14.6951 s |
-| `maxwell3d` Fwd+Bwd `(100, 100, 100)` | `50 × 400` | 100 (`ckpt=20`) | **5.0962 s** | OOM (>24 GB) |
+## 2. Checkpoint Interval Sweep (`elastic3d`, `100³`, 16 shots, `nt=60`)
 
-## 3. Elastic (`elastic2d` / `elastic3d`, 4th-order Staggered Grid)
+| Metric / Device | `k=0` (Full) | `k=5` | `k=10` | `k=20` | `k=30` |
+| --- | :---: | ---: | ---: | ---: | ---: |
+| 910B2 Peak memory (GB) | OOM (>64) | 21.27 | **20.20** | 27.70 | 37.35 |
+| 910B2 Fwd+Bwd time (s) | -- | 3.01 | 2.91 | **2.83** | 2.89 |
+| 950PR Peak memory (GB) | 69.22 | 20.47 | **19.34** | 27.27 | 37.47 |
+| 950PR Fwd+Bwd time (s) | **0.74** | 0.96 | 0.94 | 0.93 | 0.92 |
 
-### 2D Elastic vs Deepwave CUDA (Marmousi `351 × 1001`, `nt=500`, `pml=10`)
+## 3. Multi-NPU 3D Z-Slab P2P Domain Decomposition (8× Ascend 910B2)
 
-| Mode | Shots × Receivers | Ascend 910B2 (Compute / Mem) | Deepwave RTX 4090 CUDA |
-| --- | --- | ---: | --- |
-| Forward | `1 × 200` | **0.0479 s** (0.03 GB) | 0.1991 s (0.06 GB) |
-| Forward | `32 × 200` | **0.6568 s** (0.66 GB) | 0.5095 s (1.39 GB) |
-| Forward | `100 × 500` | **2.1349 s** (2.12 GB) | 1.5536 s (4.37 GB) |
-| Fwd + Bwd | `32 × 200` (`ckpt=25`) | **5.30 s** | OOM (>24 GB) |
+| Solver & Grid (`nt`) | NPUs | HBM (GB) | Wall (s) | Speedup / Scale | Overlap Gain | Rate |
+| --- | :---: | :---: | ---: | ---: | ---: | ---: |
+| `elastic3d` `600³` (30) | 2/4/8 | 16.6–17.3 | 0.805 / 0.386 / 0.212 | **7.75×** (8N) | +12.7% | 30.5 Gcells/s |
+| `maxwell3d` `600³` (30) | 2/4/8 | 7.5–7.6 | 0.255 / 0.137 / 0.075 | **6.72×** (8N) | +13.9% | 85.9 Gcells/s |
+| `scalar3d` `600³` (30) | 2/4/8 | 16.6–17.3 | 0.166 / 0.092 / 0.053 | **6.20×** (8N) | +11.6% | 121.4 Gcells/s |
+| `elastic3d` FWI `300³` (30) | 2/4/8 | 21.9–23.5 | 0.433 / 0.263 / 0.219 | **3.88×** (8N) | +8.9% (4N) | 3.7 Gcells/s |
+| `elastic3d` `1000³` (20) | 2/4/8 | 73.3–75.0 | 1.725 / 0.862 / 0.439 | OOM (1N) | +16.2% | 45.6 Gcells/s |
+| `elastic3d` FWI `460³` (30) | 2/4/8 | 72.4–75.9 | 1.661 / 0.882 / 0.527 | OOM (1N) | +7.0% | 5.5 Gcells/s |
+| `maxwell3d` `1260³` (15) | 2/4/8 | 66.6–67.2 | 1.319 / 0.635 / 0.322 | OOM (1N) | +7.6% | 93.2 Gcells/s |
+| `scalar3d` `1000³` (20) | 2/4/8 | 73.3–75.0 | 0.398 / 0.221 / 0.136 | OOM (1N) | +9.7% | 147.5 Gcells/s |
+| `scalar3d` `1600³` (10) | 8 | 296.3 | 0.263 | 4.10B cells | -- | **155.6 Gcells/s** |
+| `elastic3d` `1600³` (10) | 8 | 296.3 | 1.069 | 4.10B cells | -- | 38.3 Gcells/s |
+| `maxwell3d` `2000³` (5) | 8 | 263.5 | 0.396 | **8.00B cells** | -- | 101.1 Gcells/s |
+| `elastic3d` FWI `760³` (20) | 8 | 295.5 | 1.270 | 0.44B cells | -- | Fwd+Bwd |
 
-### 3D Elastic vs PyTorch CUDA (`pml=10`)
-
-| Mode & Grid | Shots × Receivers | `nt` | Ascend 910B2 (Compute / Mem) | RTX 4090 (PyTorch CUDA) |
-| --- | --- | ---: | ---: | --- |
-| Fwd `(100, 100, 100)` | `32 × 400` | 100 | **0.9009 s** (2.34 GB) | 8.8284 s (4.00 GB) |
-| Fwd `(100, 200, 200)` | `16 × 400` | 100 | **1.3847 s** (3.79 GB) | 15.4658 s (6.68 GB) |
-| Fwd Overthrust `(187, 201, 201)` | `16 × 400` | 100 | **2.5679 s** (6.70 GB) | 27.0547 s (11.54 GB) |
-| Fwd + Bwd `(100, 100, 100)` | `16 × 400` (`ckpt=10`) | 50 | **2.0550 s** (18.20 GB) | OOM (>24 GB) |
+Shot-level parallelism on 64-shot `scalar3d` Fwd+Bwd (`100³`, `nt=100`) achieves **5.90×** speedup on 8 NPUs with on-device HCCL AllReduce (`5.172 s` → `0.877 s`).

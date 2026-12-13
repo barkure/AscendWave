@@ -1,6 +1,8 @@
 """ctypes binding for 3D elastic Ascend C kernels."""
 
 import ctypes
+import sys
+import threading
 
 import numpy as np
 
@@ -45,40 +47,32 @@ class _E3Stats(ctypes.Structure):
     _fields_ = [("compute", ctypes.c_double), ("bytes", ctypes.c_size_t)]
 
 
-_bound = False
+_LOCK = threading.Lock()
 
 
 def _lib():
-    global _bound
-    lib = _library()
-    if not _bound:
-        lib.aw_e3_forward.argtypes = [
-            ctypes.POINTER(_E3Config),
-            _FP, _FP, _FP, _FP, _FP, _FP, _FP, _FP, _FP,
-            _IP, _IP, _FP,
-            _FP, _FP,
-            ctypes.POINTER(_E3Stats),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        lib.aw_e3_forward.restype = ctypes.c_int
-        lib.aw_e3_backward.argtypes = [
-            ctypes.c_void_p,
-            _FP, _FP, _FP, _FP, _FP, _FP, _FP, _FP, _FP, _FP,
-            ctypes.c_size_t,
-        ]
-        lib.aw_e3_backward.restype = ctypes.c_int
-        lib.aw_e3_free.argtypes = [ctypes.c_void_p]
-        lib.aw_e3_free.restype = None
-        _bound = True
-    return lib
-
-
-def _fp(a):
-    return np.ascontiguousarray(a, dtype=np.float32).ctypes.data_as(_FP)
-
-
-def _ip(a):
-    return np.ascontiguousarray(a, dtype=np.int32).ctypes.data_as(_IP)
+    with _LOCK:
+        lib = _library()
+        if not getattr(lib, "_e3_configured", False):
+            lib.aw_e3_forward.argtypes = [
+                ctypes.POINTER(_E3Config),
+                _FP, _FP, _FP, _FP, _FP, _FP, _FP, _FP, _FP,
+                _IP, _IP, _FP,
+                _FP, _FP,
+                ctypes.POINTER(_E3Stats),
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            lib.aw_e3_forward.restype = ctypes.c_int
+            lib.aw_e3_backward.argtypes = [
+                ctypes.c_void_p,
+                _FP, _FP, _FP, _FP, _FP, _FP, _FP, _FP, _FP, _FP,
+                ctypes.c_size_t,
+            ]
+            lib.aw_e3_backward.restype = ctypes.c_int
+            lib.aw_e3_free.argtypes = [ctypes.c_void_p]
+            lib.aw_e3_free.restype = None
+            lib._e3_configured = True
+        return lib
 
 
 class Elastic3DContext:
@@ -105,57 +99,27 @@ class Elastic3DContext:
 
         rc = _lib().aw_e3_backward(
             self._handle,
-            _fp(grad_t),
-            _fp(glamb), _fp(gmu), _fp(gmuzy), _fp(gmuzx), _fp(gmuyx),
-            _fp(gbz), _fp(gby), _fp(gbx), _fp(gq),
+            grad_t.ctypes.data_as(_FP),
+            glamb.ctypes.data_as(_FP),
+            gmu.ctypes.data_as(_FP),
+            gmuzy.ctypes.data_as(_FP),
+            gmuzx.ctypes.data_as(_FP),
+            gmuyx.ctypes.data_as(_FP),
+            gbz.ctypes.data_as(_FP),
+            gby.ctypes.data_as(_FP),
+            gbx.ctypes.data_as(_FP),
+            gq.ctypes.data_as(_FP),
             grad_t.size,
         )
         if rc != 0:
             raise RuntimeError(f"aw_e3_backward failed with rc={rc}")
 
+        from .elastic3d import _fold_staggered_elastic3d_gradients
+
         gl = glamb[:lz, :ly, :lx]
-        gm = gmu[:lz, :ly, :lx].copy()
-        gmzy = gmuzy[:lz, :ly, :lx]
-        gmzx = gmuzx[:lz, :ly, :lx]
-        gmyx = gmuyx[:lz, :ly, :lx]
-
-        gm[:-1, :-1, :] += 0.25 * gmzy[:-1, :-1, :]
-        gm[1:, :-1, :] += 0.25 * gmzy[:-1, :-1, :]
-        gm[:-1, 1:, :] += 0.25 * gmzy[:-1, :-1, :]
-        gm[1:, 1:, :] += 0.25 * gmzy[:-1, :-1, :]
-        gm[-1, :, :] += gmzy[-1, :, :]
-        gm[:, -1, :] += gmzy[:, -1, :]
-
-        gm[:-1, :, :-1] += 0.25 * gmzx[:-1, :, :-1]
-        gm[1:, :, :-1] += 0.25 * gmzx[:-1, :, :-1]
-        gm[:-1, :, 1:] += 0.25 * gmzx[:-1, :, :-1]
-        gm[1:, :, 1:] += 0.25 * gmzx[:-1, :, :-1]
-        gm[-1, :, :] += gmzx[-1, :, :]
-        gm[:, :, -1] += gmzx[:, :, -1]
-
-        gm[:, :-1, :-1] += 0.25 * gmyx[:, :-1, :-1]
-        gm[:, 1:, :-1] += 0.25 * gmyx[:, :-1, :-1]
-        gm[:, :-1, 1:] += 0.25 * gmyx[:, :-1, :-1]
-        gm[:, 1:, 1:] += 0.25 * gmyx[:, :-1, :-1]
-        gm[:, -1, :] += gmyx[:, -1, :]
-        gm[:, :, -1] += gmyx[:, :, -1]
-
-        gb = np.zeros((lz, ly, lx), dtype=np.float32)
-        gbz_l = gbz[:lz, :ly, :lx]
-        gby_l = gby[:lz, :ly, :lx]
-        gbx_l = gbx[:lz, :ly, :lx]
-
-        gb[:-1, :, :] += 0.5 * gbz_l[:-1, :, :]
-        gb[1:, :, :] += 0.5 * gbz_l[:-1, :, :]
-        gb[-1, :, :] += gbz_l[-1, :, :]
-
-        gb[:, :-1, :] += 0.5 * gby_l[:, :-1, :]
-        gb[:, 1:, :] += 0.5 * gby_l[:, :-1, :]
-        gb[:, -1, :] += gby_l[:, -1, :]
-
-        gb[:, :, :-1] += 0.5 * gbx_l[:, :, :-1]
-        gb[:, :, 1:] += 0.5 * gbx_l[:, :, :-1]
-        gb[:, :, -1] += gbx_l[:, :, -1]
+        gm, gb = _fold_staggered_elastic3d_gradients(
+            gmu, gmuzy, gmuzx, gmuyx, gbz, gby, gbx, logical_shape=(lz, ly, lx)
+        )
 
         return grad_cls(
             lamb=p["grid"].fold(gl),
@@ -165,9 +129,17 @@ class Elastic3DContext:
         )
 
     def close(self):
-        if self._handle:
+        if getattr(self, "_handle", None):
             _lib().aw_e3_free(self._handle)
             self._handle = None
+
+    def __del__(self):
+        if sys.is_finalizing():
+            return
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def run_forward(p, device, requires_grad, checkpoint):
@@ -186,6 +158,18 @@ def run_forward(p, device, requires_grad, checkpoint):
         checkpoint=int(checkpoint),
         dz=float(p["dz"]), dy=float(p["dy"]), dx=float(p["dx"]), dt=float(p["dt"]),
     )
+    lamb = np.ascontiguousarray(p["lamb"], dtype=np.float32)
+    mu = np.ascontiguousarray(p["mu"], dtype=np.float32)
+    muzy = np.ascontiguousarray(p["muzy"], dtype=np.float32)
+    muzx = np.ascontiguousarray(p["muzx"], dtype=np.float32)
+    muyx = np.ascontiguousarray(p["muyx"], dtype=np.float32)
+    bz = np.ascontiguousarray(p["bz"], dtype=np.float32)
+    by = np.ascontiguousarray(p["by"], dtype=np.float32)
+    bx = np.ascontiguousarray(p["bx"], dtype=np.float32)
+    profiles = np.ascontiguousarray(p["profiles"], dtype=np.float32)
+    src = np.ascontiguousarray(p["src"], dtype=np.int32)
+    rec = np.ascontiguousarray(p["rec"], dtype=np.int32)
+    q = np.ascontiguousarray(p["q"], dtype=np.float32)
     out_buf = np.zeros((p["shots"], p["sample_steps"], p["nr"]), dtype=np.float32)
     vz_final = np.zeros((p["shots"], nz, ny, pitch), dtype=np.float32)
     stats = _E3Stats()
@@ -193,12 +177,20 @@ def run_forward(p, device, requires_grad, checkpoint):
 
     rc = _lib().aw_e3_forward(
         ctypes.byref(cfg),
-        _fp(p["lamb"]), _fp(p["mu"]),
-        _fp(p["muzy"]), _fp(p["muzx"]), _fp(p["muyx"]),
-        _fp(p["bz"]), _fp(p["by"]), _fp(p["bx"]),
-        _fp(p["profiles"]),
-        _ip(p["src"]), _ip(p["rec"]), _fp(p["q"]),
-        _fp(out_buf), _fp(vz_final),
+        lamb.ctypes.data_as(_FP),
+        mu.ctypes.data_as(_FP),
+        muzy.ctypes.data_as(_FP),
+        muzx.ctypes.data_as(_FP),
+        muyx.ctypes.data_as(_FP),
+        bz.ctypes.data_as(_FP),
+        by.ctypes.data_as(_FP),
+        bx.ctypes.data_as(_FP),
+        profiles.ctypes.data_as(_FP),
+        src.ctypes.data_as(_IP),
+        rec.ctypes.data_as(_IP),
+        q.ctypes.data_as(_FP),
+        out_buf.ctypes.data_as(_FP),
+        vz_final.ctypes.data_as(_FP),
         ctypes.byref(stats),
         ctypes.byref(handle),
     )
@@ -206,6 +198,6 @@ def run_forward(p, device, requires_grad, checkpoint):
         raise RuntimeError(f"aw_e3_forward failed with rc={rc}")
 
     receivers = np.ascontiguousarray(np.transpose(out_buf, (0, 2, 1)))
-    vz_crop = np.stack([p["grid"].crop(vz_final[s]) for s in range(p["shots"])], axis=0)
+    vz_crop = p["grid"].crop(vz_final)
     ctx = Elastic3DContext(handle, p) if requires_grad else None
     return receivers, vz_crop, float(stats.compute), int(stats.bytes), ctx

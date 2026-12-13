@@ -11,26 +11,38 @@
 
 namespace {
 
-constexpr uint32_t M3_BLOCK_DIM = 48;
-
 struct M3Pool {
+    int device = 0;
     std::vector<std::pair<void*, size_t>> allocs;
     uint64_t total_bytes = 0;
 
+    M3Pool() = default;
+    M3Pool(const M3Pool&) = delete;
+    M3Pool& operator=(const M3Pool&) = delete;
+    ~M3Pool() noexcept { release(); }
+
     void* alloc(size_t bytes) {
         if (bytes == 0) bytes = 32;
-        void* p = nullptr;
-        ascendwave::check(aclrtMalloc(&p, bytes, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc");
-        allocs.push_back({p, bytes});
+        ascendwave::DeviceGuard guard(device);
+        void* p = ascendwave::devicePool().acquire(device, bytes);
+        try {
+            allocs.push_back({p, bytes});
+        } catch (...) {
+            ascendwave::devicePool().release(device, p, bytes);
+            throw;
+        }
         total_bytes += bytes;
         return p;
     }
 
-    void release() {
-        for (auto& kv : allocs) {
-            aclrtFree(kv.first);
+    void release() noexcept {
+        if (!allocs.empty()) {
+            ascendwave::DeviceGuard guard(device, std::nothrow);
+            for (auto& kv : allocs) {
+                ascendwave::devicePool().release(device, kv.first, kv.second);
+            }
+            allocs.clear();
         }
-        allocs.clear();
         total_bytes = 0;
     }
 };
@@ -118,6 +130,7 @@ struct M3Stats {
 
 struct M3Context {
     M3Config cfg{};
+    uint32_t block_dim = 0;
     aclrtStream stream{};
     M3Pool pool{};
     void *ca{}, *cb{}, *src{}, *rec{}, *q{};
@@ -128,7 +141,7 @@ struct M3Context {
 
 static inline void m3_step_fwd(M3Context* ctx, int32_t t, bool capture, void* hist[6]) {
     const auto& c = ctx->cfg;
-    uint32_t bd = M3_BLOCK_DIM;
+    uint32_t bd = ctx->block_dim;
     float inv_dz = 1.0f / c.dz;
     float inv_dy = 1.0f / c.dy;
     float inv_dx = 1.0f / c.dx;
@@ -171,10 +184,11 @@ extern "C" int aw_m3_checkpoint_abi() { return 1; }
 extern "C" void aw_m3_free(void* ptr) {
     if (!ptr) return;
     auto* ctx = static_cast<M3Context*>(ptr);
-    aclrtSetDevice(ctx->cfg.device);
+    ascendwave::DeviceGuard deviceGuard(ctx->cfg.device, std::nothrow);
+    if (deviceGuard.ok() && ctx->stream) (void)aclrtSynchronizeStream(ctx->stream);
     ctx->ring.release();
     ctx->pool.release();
-    if (ctx->stream) aclrtDestroyStream(ctx->stream);
+    if (deviceGuard.ok() && ctx->stream) (void)aclrtDestroyStream(ctx->stream);
     delete ctx;
 }
 
@@ -190,11 +204,19 @@ extern "C" int aw_m3_forward(
     size_t out_elems,
     void** ctx_out,
     M3Stats* stats) {
+    M3Context* ctx = nullptr;
+    try {
+    if (ctx_out) *ctx_out = nullptr;
     ascendwave::initialize();
-    auto* ctx = new M3Context();
+    ascendwave::DeviceGuard deviceGuard(cfg->device);
+    ctx = new M3Context();
     ctx->cfg = *cfg;
     const auto& c = ctx->cfg;
-    ascendwave::check(aclrtSetDevice(c.device), "aclrtSetDevice");
+    ctx->pool.device = c.device;
+    ctx->ring.pool.device = c.device;
+    int32_t aiv_cores = ascendwave::queryDeviceInfo(c.device).aivCores;
+    if (aiv_cores < 1) throw std::runtime_error("no vector cores");
+    ctx->block_dim = static_cast<uint32_t>(aiv_cores);
     ascendwave::check(aclrtCreateStream(&ctx->stream), "aclrtCreateStream");
 
     size_t vol_elems = static_cast<size_t>(c.nz) * c.ny * c.pitch;
@@ -238,7 +260,7 @@ extern "C" int aw_m3_forward(
     for (int32_t t = 0; t < c.nt; ++t) {
         if (t % c.receiver_stride == 0) {
             int32_t rec_t = t / c.receiver_stride;
-            aw_m3_record_kernel<<<M3_BLOCK_DIM, nullptr, ctx->stream>>>(
+            aw_m3_record_kernel<<<ctx->block_dim, nullptr, ctx->stream>>>(
                 (GM_ADDR)(ctx->ez), (GM_ADDR)(ctx->rec), (GM_ADDR)(out_dev),
                 c.shots, c.nr, c.sample_steps, rec_t, static_cast<int32_t>(vol_elems));
         }
@@ -268,6 +290,15 @@ extern "C" int aw_m3_forward(
         aw_m3_free(ctx);
     }
     return 0;
+    } catch (const std::exception& e) {
+        if (ctx) aw_m3_free(ctx);
+        std::fprintf(stderr, "[aw_m3_forward] error: %s\n", e.what());
+        return -1;
+    } catch (...) {
+        if (ctx) aw_m3_free(ctx);
+        std::fprintf(stderr, "[aw_m3_forward] unknown error\n");
+        return -1;
+    }
 }
 
 extern "C" int aw_m3_backward(
@@ -281,18 +312,21 @@ extern "C" int aw_m3_backward(
     float* gsig_host,
     float* gq_host,
     size_t grad_elems) {
+    try {
     auto* ctx = static_cast<M3Context*>(ptr);
     const auto& c = ctx->cfg;
-    ascendwave::check(aclrtSetDevice(c.device), "aclrtSetDevice");
+    ascendwave::DeviceGuard deviceGuard(c.device);
 
     size_t vol_elems = static_cast<size_t>(c.nz) * c.ny * c.pitch;
     size_t vol_bytes = vol_elems * sizeof(float);
-    uint32_t bd = M3_BLOCK_DIM;
+    uint32_t bd = ctx->block_dim;
     float inv_dz = 1.0f / c.dz;
     float inv_dy = 1.0f / c.dy;
     float inv_dx = 1.0f / c.dx;
 
     M3Pool bpool;
+    bpool.device = c.device;
+    ascendwave::StreamSyncGuard bwdSync{ctx->stream, true};
     void* grad_dev     = bpool.alloc(grad_elems * sizeof(float));
     void* dca_deps_dev = bpool.alloc(vol_bytes);
     void* dca_dsig_dev = bpool.alloc(vol_bytes);
@@ -396,9 +430,17 @@ extern "C" int aw_m3_backward(
     }
 
     ascendwave::check(aclrtSynchronizeStream(ctx->stream), "sync bwd");
+    bwdSync.armed = false;
     ascendwave::check(aclrtMemcpy(geps_host, vol_bytes, geps_dev, vol_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h geps");
     ascendwave::check(aclrtMemcpy(gsig_host, vol_bytes, gsig_dev, vol_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h gsig");
     ascendwave::check(aclrtMemcpy(gq_host, gq_bytes, gq_dev, gq_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "d2h gq");
     bpool.release();
     return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[aw_m3_backward] error: %s\n", e.what());
+        return -1;
+    } catch (...) {
+        std::fprintf(stderr, "[aw_m3_backward] unknown error\n");
+        return -1;
+    }
 }

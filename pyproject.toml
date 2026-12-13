@@ -3,6 +3,8 @@ name = "ascendwave"
 version = "0.1.0"
 description = "Multi-physics wave modelling and FWI with native Ascend C kernels"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "barkure", email = "thebarkure@gmail.com" }
 ]
