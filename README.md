@@ -30,7 +30,28 @@ with aw.elastic3d(
     grad = res.backward(res.receivers - d_obs)
 ```
 
-### Multi-NPU 2D Hybrid Parallelism (Shot × Z-Slab Domain Decomposition)
+### PyTorch Autograd Integration (Optional)
+
+Install the optional PyTorch extra (`pip install -e ".[torch]"`) to compose any of the six native Ascend C solvers directly with `torch.autograd`, PyTorch optimizers, or neural-network priors:
+
+```python
+import torch
+import ascendwave.pytorch as awt
+
+vp = torch.tensor(vp_init, dtype=torch.float32, requires_grad=True)
+vs = torch.tensor(vs_init, dtype=torch.float32, requires_grad=True)
+lamb, mu, b = awt.vp_vs_rho_to_lame(vp, vs, rho)
+
+rec = awt.elastic3d(
+    lamb, mu, b, grid_spacing=(dx, dx, dx), dt=dt,
+    source_amplitudes=wavelet, source_locations=src,
+    receiver_locations=rec_loc, pml_width=10, checkpoint_interval=10,
+)
+loss = 0.5 * torch.nn.functional.mse_loss(rec, d_obs)
+loss.backward()
+```
+
+### Multi-NPU Shot-Domain Hybrid Parallelism (Shot × Z-Slab Domain Decomposition)
 
 ```python
 from ascendwave import HybridParallelPool
