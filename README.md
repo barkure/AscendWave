@@ -97,3 +97,7 @@ uv run python scripts/check_adjoint_dot_product.py --backend npu --eps 2e-2 --to
 ## License
 
 MIT License (see [LICENSE](LICENSE)).
+
+## Trademark Notice
+
+Ascend is a trademark of Huawei Technologies Co., Ltd. AscendWave is an independent academic open-source project and is not affiliated with, endorsed by, or sponsored by Huawei.
